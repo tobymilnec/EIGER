@@ -19,10 +19,11 @@ EIGER needs Python 3.10 or later. It depends on numpy, pandas and scipy.
 ```sh
 pip install eiger-2.2.0-py3-none-any.whl          # a built wheel
 pip install .                                        # or from a source checkout
-pip install "./eiger-2.2.0-py3-none-any.whl[legacy]" # adds the --legacy caller
+pip install "./eiger-2.2.0-py3-none-any.whl[legacy]" # adds --mode adj
 ```
 
-The `legacy` extra adds numba and scikit-learn. Only `--legacy` needs them.
+The `legacy` extra adds numba and scikit-learn. Only `--mode adj` (alias
+`--legacy`) needs them.
 
 ## Quick start
 
@@ -68,12 +69,29 @@ Axis inference has been checked only in simulations with one retained axis
 and no missing values. Typical real data fall outside those settings, so it
 stays off by default.
 
-## Legacy caller
+## Modes
 
-`eiger2 call --legacy` runs the originally published covariance statistic,
+`eiger2 call --mode win|adj` chooses the co-variation statistic. Both modes
+use the same region rules, score and permutation FDR.
+
+| mode | profile (`caller` column, `region_id` prefix) | statistic | threshold | missing data | extra needed |
+|---|---|---|---|---|---|
+| `win` (default) | `newer`, `EIGER2_` | Pearson correlation of neighbouring CpGs averaged over a window of 4 CpGs (`--statistic covariance`, `--window`) | 0.995 quantile of a distant-lag null, recomputed in every scan (`--null-quantile`, `--null-replicates`, `--null-min-lag`) | pairwise-complete: an edge needs at least 5 samples observed at both CpGs, otherwise it breaks a region | none |
+| `adj` (alias `--legacy`) | `legacy`, `EIGER1_` | covariance of adjacent CpGs, with the original 2023 code | fixed, `--cov-threshold` (default 0.01) | each CpG's missing values filled with its mean (0.5 for a CpG with no observations); `--no-impute` for complete-case covariance | `[legacy]` (numba, scikit-learn) |
+
+The names are approximate: `--mode win --window 1` is adjacent-pair
+correlation, and `--mode win --statistic covariance` is windowed covariance.
+The real distinction is a fixed covariance threshold on imputed values (`adj`)
+versus a pairwise-complete statistic with a threshold from a distant-lag null
+(`win`).
+
+`eiger2 call --mode adj` runs the originally published covariance statistic,
 with row-mean imputation and a fixed threshold of 0.01 (`--cov-threshold`),
-inside the same permutation FDR. Its regions differ from those of pre-2.2
-`--legacy` output. See the [migration notes](docs/USER_GUIDE.md#migrating-from-earlier-versions).
+inside the same permutation FDR. `--legacy` is a supported alias of
+`--mode adj` and keeps working, without a warning; `--mode adj` is preferred
+in new scripts. Both spellings give byte-identical outputs. Its regions differ
+from those of pre-2.2 `--legacy` output. See the
+[migration notes](docs/USER_GUIDE.md#migrating-from-earlier-versions).
 
 ## Runtime
 

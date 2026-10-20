@@ -14,7 +14,8 @@ pip install ".[legacy,dev]"                                # from a checkout, wi
 ```
 
 Python 3.10 or later. The default install is enough for everything except
-`--legacy`. Without the extra, `--legacy` exits with an install hint.
+`--mode adj` (alias `--legacy`). Without the extra, `--mode adj` exits with an
+install hint.
 `environment.yml` describes an equivalent conda environment.
 
 ## Inputs
@@ -46,7 +47,7 @@ Rows may be in any order. EIGER sorts them by chromosome (`chr1`…`chr22`,
 `chrX`, `chrY`, `chrM`, then other contigs alphabetically) and by position.
 The `cpg_index_*` output columns refer to this sorted order.
 
-**Size requirement.** The default profile sets its threshold from CpG pairs at
+**Size requirement.** Mode `win` (the default) sets its threshold from CpG pairs at
 least 1,000 rows apart on the same chromosome. At least one chromosome must
 therefore have 3,002 or more CpGs; otherwise the run stops with an
 explanation. Shorter chromosomes are still scanned, using the threshold from
@@ -64,6 +65,9 @@ betas, depth, locations = load_matrix(cache, reference, min_depth=5)
 ```
 
 ## What `eiger2 call` does
+
+These steps describe the default mode, `win`. Mode `adj` changes only steps 1
+and 2 (see [Modes](#modes)).
 
 1. **Scan.** For each pair of adjacent CpGs, compute a co-variation statistic
    across samples. The default is Pearson correlation averaged over a window of
@@ -108,11 +112,11 @@ One row per candidate region, in genomic order. `NA` marks a missing value.
 
 | column | meaning |
 |---|---|
-| `region_id` | `EIGER2_<chr>_<start>_<end>` (`EIGER1_…` for `--legacy`); depends only on the profile and coordinates |
+| `region_id` | `EIGER2_<chr>_<start>_<end>` (`EIGER1_…` for `--mode adj`); depends only on the profile and coordinates |
 | `chr`, `start`, `end` | region coordinates: start of the first CpG, end of the last |
 | `n_cpg` | CpGs in the region |
 | `cpg_index_start`, `cpg_index_end` | first and last row in the sorted input |
-| `caller` | `newer` or `legacy` |
+| `caller` | `newer` (mode `win`) or `legacy` (mode `adj`) |
 | `region_score` | `S`, the summed excess of the statistic over the threshold |
 | `statistic_mean` | mean edge statistic inside the region |
 | `scan_threshold` | the observed scan's threshold |
@@ -223,15 +227,18 @@ experimental.
 | `--min-sample-fraction` | keep all | drop CpGs observed in fewer than this fraction of samples |
 | `--min-cpgs` | 4 | minimum region length |
 | `--max-cpg-gap-bp` | 300 | largest gap between adjacent CpGs of a region |
-| `--statistic`, `--window` | correlation, 4 | default profile only |
-| `--null-quantile`, `--null-replicates`, `--null-min-lag` | 0.995, 8, 1000 | default profile's threshold: quantile, internal lag draws, minimum lag in rows |
-| `--legacy`, `--cov-threshold`, `--no-impute` | off, 0.01, off | legacy profile and its settings |
+| `--mode` | `win` | `win` or `adj` ([Modes](#modes)) |
+| `--legacy` | off | alias of `--mode adj`; cannot be combined with `--mode win` |
+| `--statistic`, `--window` | correlation, 4 | mode `win` only |
+| `--null-quantile`, `--null-replicates`, `--null-min-lag` | 0.995, 8, 1000 | mode `win` only: threshold quantile, internal lag draws, minimum lag in rows |
+| `--cov-threshold`, `--no-impute` | 0.01, off | mode `adj` only: fixed threshold; complete-case covariance |
 | `--axis-annotations` | `descriptive` | or `off`, `experimental-inference` |
 | `--scan-mode` | `chromosome` | or `whole` (same results, more memory) |
 | `--storage-dtype` | `float64` | `float32` reduces matrix storage; peak-memory savings vary |
 | `--no-discoveries-table`, `--save-null-scores`, `--quiet` | off | output and progress controls |
 
-A profile-specific option used with the other profile is an error. Exit codes
+An option of one mode used with the other mode is an error (exit 1), and so is
+`--legacy --mode win` (exit 2). Exit codes
 are 0 for success (including no candidates), 1 for an input or method error
 (explained on stderr) and 2 for a command-line usage error.
 
@@ -260,7 +267,7 @@ and an estimate of the remaining time go to stderr.
 ## Python API
 
 ```python
-from eiger2 import call_coordinated_regions, RegionFdrConfig, LEGACY
+from eiger2 import call_coordinated_regions, RegionFdrConfig, profile_for_mode
 
 run = call_coordinated_regions(betas, locations, sample_names=names,
                                config=RegionFdrConfig())
@@ -269,24 +276,48 @@ run.discoveries    # the selected subset
 run.permutations   # the permutations.csv table
 run.manifest       # the run's manifest (without the CLI's file checksums)
 
-legacy = call_coordinated_regions(betas, locations,
-                                  config=RegionFdrConfig(profile=LEGACY))
+adj = call_coordinated_regions(
+    betas, locations, config=RegionFdrConfig(profile=profile_for_mode("adj"))
+)
 ```
 
 `betas` is a CpG-by-sample array and `locations` a table with `chr`, `start`
 and `end`. `RegionFdrConfig` takes the same settings as the command line.
+`profile_for_mode("adj")` and `profile_for_mode("win")` return the frozen
+profiles `LEGACY` and `NEWER` (also available as `MODES["adj"]` and
+`MODES["win"]`), and a profile's read-only `.mode` gives its mode name.
 `coordination_fdr(observed_scores, null_scores_per_permutation)` computes
 q-values from region scores, and `annotate_axes(betas, regions)` annotates a
 fixed set of regions given as inclusive CpG row ranges.
 
-## Legacy caller
+## Modes
 
-`--legacy` computes the covariance of adjacent CpGs with the original 2023
+`--mode` chooses the co-variation statistic and its threshold. Region
+geometry, score and the permutation FDR are the same in both modes.
+
+| mode | profile (`caller` column, `region_id` prefix) | statistic | threshold | missing data | extra needed |
+|---|---|---|---|---|---|
+| `win` (default) | `newer`, `EIGER2_` | Pearson correlation of neighbouring CpGs averaged over a window of 4 CpGs (`--statistic covariance`, `--window`) | 0.995 quantile of a distant-lag null, recomputed in every scan (`--null-quantile`, `--null-replicates`, `--null-min-lag`) | pairwise-complete: an edge needs at least 5 samples observed at both CpGs, otherwise it breaks a region | none |
+| `adj` (alias `--legacy`) | `legacy`, `EIGER1_` | covariance of adjacent CpGs, with the original 2023 code | fixed, `--cov-threshold` (default 0.01) | each CpG's missing values filled with its mean (0.5 for a CpG with no observations); `--no-impute` for complete-case covariance | `[legacy]` (numba, scikit-learn) |
+
+The names are approximate: `--mode win --window 1` is adjacent-pair
+correlation, and `--mode win --statistic covariance` is windowed covariance.
+The real distinction is a fixed covariance threshold on imputed values (`adj`)
+versus a pairwise-complete statistic with a threshold from a distant-lag null
+(`win`).
+
+Mode `adj` computes the covariance of adjacent CpGs with the original 2023
 code, after filling missing values with each CpG's mean (0.5 for a CpG with
-no observations). It uses a fixed threshold of 0.01 (`--cov-threshold`). The
-region geometry, score and permutation FDR are the same as the default
-profile's. A fixed covariance threshold depends on the scale of the data;
-the default profile's threshold does not.
+no observations). It uses a fixed threshold of 0.01 (`--cov-threshold`). A
+fixed covariance threshold depends on the scale of the data; the threshold of
+mode `win` does not.
+
+`--legacy` is a supported alias of `--mode adj`. It keeps working, without a
+warning, and gives byte-identical outputs; `--mode adj` is preferred in new
+scripts. The mode is recorded as the manifest's top-level `mode`
+(`"win"` or `"adj"`). Every other output value is the same as in 2.2: the
+profile names `newer` and `legacy`, the `caller` column, the `EIGER2_` and
+`EIGER1_` prefixes and `reference_profile`.
 
 ## Migrating from earlier versions
 
