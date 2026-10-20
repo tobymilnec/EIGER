@@ -48,7 +48,7 @@ DEFAULT_ABSENT := --require-absent numba --require-absent sklearn \
 
 .DEFAULT_GOAL := help
 .PHONY: help install-dev lint test build wheel-check wheel-gate \
-        smoke-newer smoke-legacy smoke check
+        smoke-newer smoke-legacy smoke check reference-env differential
 
 help: ## Show this help
 	@echo "EIGER $(VERSION) -- software development tasks"
@@ -287,3 +287,45 @@ smoke: ## Every documented command over one generated temporary input
 
 check: lint test wheel-check smoke ## The complete local software gate
 	@echo "[check] lint, software tests, isolated wheel check and smoke runs passed"
+
+# ---------------------------------------------------------------------------
+# Differential identity test against a reference release
+#
+# `tools/compare_runs.py` is the single definition of identical results.
+# `make reference-env` installs the reference release from its Git tag (never
+# from the working tree) into a virtual environment OUTSIDE the checkout, with
+# the benchmark lock file's dependency versions; `make differential` then runs
+# every case of tools/differential_cases.py through `eiger2 call` with both
+# interpreters and compares the outputs. Both must share the locked
+# dependency versions and BLAS (the runner checks), e.g.
+#
+#     python -m pip install -c constraints/benchmark-2026.txt -e ".[legacy,dev]"
+#     make reference-env PYTHON=python REFERENCE_ENV=$HOME/eiger-ref-v2.2.0
+#     make differential PYTHON=python \
+#         REFERENCE_PYTHON=$HOME/eiger-ref-v2.2.0/bin/python
+# ---------------------------------------------------------------------------
+REFERENCE_TAG     ?= v2.2.0
+REFERENCE_ENV     ?= $${TMPDIR:-/tmp}/eiger-reference-$(REFERENCE_TAG)
+REFERENCE_PYTHON  ?= $(REFERENCE_ENV)/bin/python
+CONSTRAINTS       ?= $(CURDIR)/constraints/benchmark-2026.txt
+DIFFERENTIAL_ARGS ?= --jobs 4
+
+reference-env: ## Install REFERENCE_TAG (default v2.2.0) from its tag into REFERENCE_ENV with the lock file
+	@ENV="$(REFERENCE_ENV)" && \
+	case "$$ENV" in "$(CURDIR)"|"$(CURDIR)"/*) \
+	    echo "[reference-env] REFERENCE_ENV must lie outside the checkout" >&2; \
+	    exit 1;; esac && \
+	SRC="$$(mktemp -d "$${TMPDIR:-/tmp}/eiger-reference-src.XXXXXX")" && \
+	trap 'test -n "$$SRC" && rm -rf "$$SRC"' EXIT HUP INT TERM && \
+	git -C "$(CURDIR)" archive "$(REFERENCE_TAG)" | tar -x -C "$$SRC" && \
+	echo "[reference-env] $(REFERENCE_TAG) = $$(git -C "$(CURDIR)" rev-parse "$(REFERENCE_TAG)^{commit}")" && \
+	$(PYTHON) -m venv "$$ENV" && \
+	"$$ENV/bin/python" -m pip install --disable-pip-version-check -q \
+	    -c "$(CONSTRAINTS)" "$$SRC[legacy]" && \
+	"$$ENV/bin/python" -m pip check && \
+	echo "[reference-env] $(REFERENCE_TAG) installed: $$ENV/bin/python"
+
+differential: ## Compare the checkout with REFERENCE_PYTHON on every differential case
+	$(PYTHON) tools/differential.py --reference-python "$(REFERENCE_PYTHON)" \
+	    --candidate-python "$(PYTHON)" --candidate-pythonpath "$(CURDIR)/Python" \
+	    $(DIFFERENTIAL_ARGS)

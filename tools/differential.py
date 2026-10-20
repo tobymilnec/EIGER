@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""Differential identity test: the checkout against a reference EIGER install.
+
+    python tools/differential.py --reference-python REF/bin/python \\
+        [--candidate-python python] [--work DIR] [--blas-threads 1,unset] \\
+        [--cases PATTERN ...] [--jobs N] [--fail-on-skip]
+
+Runs every case of ``tools/differential_cases.py`` through ``eiger2 call``
+twice -- once with the reference interpreter (EIGER v2.2.0 installed from its
+tag) and once with the candidate interpreter (the checkout) -- and compares
+the two output directories with ``tools/compare_runs.py``, the single
+definition of identity. Exit status 0 when every case that ran is identical,
+1 otherwise (or when a case is skipped under ``--fail-on-skip``).
+
+Both interpreters must have the same locked dependency versions
+(``constraints/benchmark-2026.txt``) and BLAS; the runner checks numpy,
+pandas, scipy, numba and the BLAS library before running anything, because
+identity is defined within one environment only. Each pair of runs uses the
+same clean environment: ``LANG=C``, ``PYTHONHASHSEED=0`` and, per
+``--blas-threads``, either every BLAS/OpenMP/numba thread variable set to 1
+or none of them set.
+
+Reference setup (once), from the repository root::
+
+    make reference-env REFERENCE_ENV=/path/outside/the/repo/ref-v2.2.0
+    make differential PYTHON=/path/to/dev/python \\
+        REFERENCE_PYTHON=/path/outside/the/repo/ref-v2.2.0/bin/python
+"""
+
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import compare_runs  # noqa: E402
+import differential_cases as cases_module  # noqa: E402
+
+THREAD_VARIABLES = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+                    "VECLIB_MAXIMUM_THREADS", "NUMBA_NUM_THREADS")
+PROBE = r"""
+import json, sys
+import numpy, pandas, scipy
+info = {"python": sys.version.split()[0], "numpy": numpy.__version__,
+        "pandas": pandas.__version__, "scipy": scipy.__version__}
+try:
+    import numba
+    info["numba"] = numba.__version__
+except ImportError:
+    info["numba"] = None
+try:
+    blas = numpy.show_config(mode="dicts")["Build Dependencies"]["blas"]
+    info["blas"] = f"{blas.get('name')} {blas.get('version')}"
+except Exception as exc:
+    info["blas"] = f"unknown ({type(exc).__name__})"
+import eiger2
+info["eiger2_file"] = eiger2.__file__
+info["eiger2_version"] = eiger2.__version__
+print(json.dumps(info))
+"""
+#: Must agree between the two interpreters for identity to be meaningful.
+SAME_ENVIRONMENT = ("python", "numpy", "pandas", "scipy", "numba", "blas")
+
+
+def clean_environment(blas_threads: str, pythonpath: str | None) -> dict[str, str]:
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME", "/tmp"),
+        "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
+        "LANG": "C",
+        "LC_ALL": "C",
+        "PYTHONHASHSEED": "0",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "MPLBACKEND": "Agg",
+    }
+    if blas_threads != "unset":
+        env.update(dict.fromkeys(THREAD_VARIABLES, blas_threads))
+    if pythonpath:
+        env["PYTHONPATH"] = pythonpath
+    return env
+
+
+def probe(python: str, pythonpath: str | None, cwd: Path) -> dict:
+    result = subprocess.run(
+        [python, "-c", PROBE], capture_output=True, text=True, cwd=cwd,
+        env=clean_environment("1", pythonpath),
+    )
+    if result.returncode != 0:
+        raise SystemExit(f"[differential] cannot import eiger2 with {python}:\n"
+                         f"{result.stderr}")
+    return json.loads(result.stdout.strip().splitlines()[-1])
+
+
+def candidate_help(python: str, pythonpath: str | None, cwd: Path) -> str:
+    result = subprocess.run(
+        [python, "-m", "eiger2.cli", "call", "--help"], capture_output=True,
+        text=True, cwd=cwd, env=clean_environment("1", pythonpath),
+    )
+    return result.stdout
+
+
+def run_eiger(python: str, args: list[str], out: Path, *, chunk_rows: int | None,
+              blas_threads: str, pythonpath: str | None, cwd: Path) -> dict:
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if chunk_rows is None:
+        command = [python, "-m", "eiger2.cli", "call", *args, "--out", str(out)]
+    else:
+        command = [python, str(HERE / "differential_driver.py"),
+                   "--chunk-rows", str(chunk_rows), "--", "call", *args,
+                   "--out", str(out)]
+    started = time.perf_counter()
+    result = subprocess.run(command, capture_output=True, text=True, cwd=cwd,
+                            env=clean_environment(blas_threads, pythonpath))
+    (out.parent / f"{out.name}.stdout").write_text(result.stdout)
+    (out.parent / f"{out.name}.stderr").write_text(result.stderr)
+    return {"exit": result.returncode, "seconds": time.perf_counter() - started,
+            "stderr_tail": result.stderr.strip().splitlines()[-3:]}
+
+
+def run_case(case, blas: str, options, data_dir: Path, runs_dir: Path,
+             help_text: str) -> dict:
+    record = {"case": case.name, "group": case.group, "blas_threads": blas}
+    missing = [opt for opt in case.requires if opt not in help_text]
+    if missing:
+        record.update(outcome="SKIPPED",
+                      detail=f"candidate has no {', '.join(missing)}")
+        return record
+    base = runs_dir / f"blas-{blas}" / case.name
+    inputs = cases_module.input_args(case, data_dir)
+    common = {"chunk_rows": case.chunk_rows, "blas_threads": blas,
+              "cwd": runs_dir}
+    ref = run_eiger(options.reference_python, inputs + list(case.args),
+                    base / "reference", pythonpath=None, **common)
+    cand = run_eiger(options.candidate_python, inputs + list(case.cand_args()),
+                     base / "candidate", pythonpath=options.candidate_pythonpath,
+                     **common)
+    record["seconds"] = round(ref["seconds"] + cand["seconds"], 2)
+    record["reference_args"] = list(case.args)
+    record["candidate_args"] = list(case.cand_args())
+    if ref["exit"] != 0 or cand["exit"] != 0:
+        record.update(outcome="ERROR" if ref["exit"] == cand["exit"] else "DIFFERENT",
+                      detail=f"exit codes: reference {ref['exit']}, candidate "
+                             f"{cand['exit']}; reference stderr "
+                             f"{ref['stderr_tail']}; candidate stderr "
+                             f"{cand['stderr_tail']}")
+        return record
+    status = json.loads((base / "reference" / "run_manifest.json").read_text())[
+        "status"]
+    record["status"] = status
+    differences = compare_runs.compare_runs(base / "reference", base / "candidate")
+    if case.expect_status and status != case.expect_status:
+        differences = [f"case invalid: reference status {status!r}, case expects "
+                       f"{case.expect_status!r}", *differences]
+        record["outcome"] = "INVALID"
+    else:
+        record["outcome"] = "IDENTICAL" if not differences else "DIFFERENT"
+    record["differences"] = differences
+    return record
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--reference-python", required=True,
+                        help="interpreter with the reference EIGER (v2.2.0 from "
+                             "its tag) installed")
+    parser.add_argument("--candidate-python", default=sys.executable,
+                        help="interpreter that imports the checkout (default: "
+                             "this one)")
+    parser.add_argument("--candidate-pythonpath", default=None,
+                        help="PYTHONPATH for the candidate only, e.g. "
+                             "<checkout>/Python when it is not installed")
+    parser.add_argument("--candidate-source", type=Path,
+                        default=HERE.parent / "Python",
+                        help="the candidate's eiger2 must be imported from here "
+                             "(default: this checkout's Python/)")
+    parser.add_argument("--work", type=Path, default=None,
+                        help="working directory (default: a new temporary one, "
+                             "kept for inspection)")
+    parser.add_argument("--blas-threads", default="1,unset",
+                        help="comma-separated BLAS thread settings to run every "
+                             "case under: integers or 'unset' (default 1,unset)")
+    parser.add_argument("--cases", nargs="*", default=None,
+                        help="run only cases matching these glob patterns")
+    parser.add_argument("--jobs", type=int, default=1,
+                        help="cases run concurrently (default 1)")
+    parser.add_argument("--fail-on-skip", action="store_true",
+                        help="a skipped case fails the run")
+    parser.add_argument("--allow-environment-mismatch", action="store_true",
+                        help="do not require identical dependency versions")
+    options = parser.parse_args(argv)
+
+    work = options.work or Path(tempfile.mkdtemp(prefix="eiger-differential-"))
+    work.mkdir(parents=True, exist_ok=True)
+    data_dir, runs_dir = work / "data", work / "runs"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+
+    ref_info = probe(options.reference_python, None, runs_dir)
+    cand_info = probe(options.candidate_python, options.candidate_pythonpath,
+                      runs_dir)
+    print(f"[differential] reference: eiger {ref_info['eiger2_version']} from "
+          f"{ref_info['eiger2_file']}")
+    print(f"[differential] candidate: eiger {cand_info['eiger2_version']} from "
+          f"{cand_info['eiger2_file']}")
+    source = options.candidate_source.resolve()
+    if not Path(cand_info["eiger2_file"]).resolve().is_relative_to(source):
+        raise SystemExit(f"[differential] the candidate imports eiger2 from "
+                         f"{cand_info['eiger2_file']}, not from {source}")
+    if Path(ref_info["eiger2_file"]).resolve().is_relative_to(source):
+        raise SystemExit("[differential] the reference imports eiger2 from the "
+                         "checkout; install the reference from its tag")
+    mismatched = [k for k in SAME_ENVIRONMENT if ref_info[k] != cand_info[k]]
+    environment = {k: ref_info[k] for k in SAME_ENVIRONMENT}
+    print(f"[differential] environment: {environment}")
+    if mismatched:
+        message = ("[differential] the two interpreters differ in "
+                   + ", ".join(f"{k} ({ref_info[k]} vs {cand_info[k]})"
+                               for k in mismatched))
+        if not options.allow_environment_mismatch:
+            raise SystemExit(message + "; identity is defined within one "
+                             "environment only")
+        print(message + " (allowed)")
+
+    cases_module.write_datasets(data_dir)
+    selected = [c for c in cases_module.CASES
+                if not options.cases
+                or any(fnmatch.fnmatch(c.name, p) for p in options.cases)]
+    if not selected:
+        raise SystemExit("[differential] no case matches --cases")
+    help_text = candidate_help(options.candidate_python,
+                               options.candidate_pythonpath, runs_dir)
+    settings = [s.strip() for s in options.blas_threads.split(",") if s.strip()]
+    jobs = [(case, blas) for blas in settings for case in selected]
+    print(f"[differential] {len(selected)} cases x BLAS threads {settings}; "
+          f"work directory {work}")
+
+    started = time.perf_counter()
+
+    def one(job):
+        case, blas = job
+        record = run_case(case, blas, options, data_dir, runs_dir, help_text)
+        line = (f"[differential] {record['outcome']:9s} blas={blas:5s} "
+                f"{case.name:34s} {record.get('status', '') or '':15s} "
+                f"{record.get('seconds', '')}")
+        print(line, flush=True)
+        for difference in (record.get("differences") or [])[:10]:
+            print(f"    {difference}", flush=True)
+        if record.get("detail"):
+            print(f"    {record['detail']}", flush=True)
+        return record
+
+    with ThreadPoolExecutor(max_workers=max(1, options.jobs)) as pool:
+        records = list(pool.map(one, jobs))
+
+    counts: dict[str, int] = {}
+    for record in records:
+        counts[record["outcome"]] = counts.get(record["outcome"], 0) + 1
+    summary = {"environment": environment, "reference": ref_info,
+               "candidate": cand_info, "counts": counts, "records": records,
+               "seconds": round(time.perf_counter() - started, 1)}
+    (work / "differential_summary.json").write_text(json.dumps(summary, indent=2))
+    print(f"[differential] {counts} in {summary['seconds']} s; summary in "
+          f"{work / 'differential_summary.json'}")
+    failed = any(r["outcome"] not in ("IDENTICAL", "SKIPPED") for r in records)
+    if options.fail_on_skip and counts.get("SKIPPED"):
+        failed = True
+    print("[differential] " + ("FAILED" if failed else "PASSED"))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
