@@ -75,3 +75,42 @@ jobs:
       # with the install hint, then adds `[legacy]` and runs the legacy caller.
       - name: Build, install and smoke-test the wheel
         run: make wheel-gate PYTHON=python
+
+  # Identity of results: EIGER v2.2.0, installed from its Git tag, against the
+  # checkout, on every case of tools/differential_cases.py, compared by
+  # tools/compare_runs.py (the single definition of identical results). Both
+  # sides use the benchmark lock file's dependency versions on one runner, so
+  # the comparison is within one environment. The golden random-stream test
+  # must pass here; the editable jobs above, on unpinned numpy, only report.
+  differential:
+    name: differential identity vs v2.2.0 (lock file, Python 3.11)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The reference is installed from the v2.2.0 tag.
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install the checkout with the lock file
+        run: |
+          python -m pip install --upgrade pip
+          pip install -c constraints/benchmark-2026.txt -e ".[legacy,dev]"
+          pip check
+      - name: Golden random streams (must match on the lock)
+        run: python -m pytest tests/test_rng_stream.py -q
+      - name: Install the reference release from its tag
+        run: make reference-env PYTHON=python REFERENCE_ENV="$RUNNER_TEMP/ref-v2.2.0"
+      - name: Differential identity test
+        run: >
+          make differential PYTHON=python
+          REFERENCE_PYTHON="$RUNNER_TEMP/ref-v2.2.0/bin/python"
+          DIFFERENTIAL_ARGS="--jobs 4 --work $RUNNER_TEMP/differential"
+      - name: Keep the differential outputs of a failed run
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: differential-outputs
+          path: ${{ runner.temp }}/differential
+          if-no-files-found: ignore
