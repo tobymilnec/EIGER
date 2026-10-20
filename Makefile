@@ -40,6 +40,7 @@ VERSION  := $(shell sed -n 's/^__version__ = "\(.*\)"$$/\1/p' $(CURDIR)/Python/e
 # wheel into, never from the checkout; the mode's own path checks enforce that.
 WHEEL_CHECKER   := $(CURDIR)/tools/check_wheel.py
 MANIFEST_CHECKER := $(CURDIR)/tools/check_smoke_manifest.py
+RUN_COMPARER    := $(CURDIR)/tools/compare_runs.py
 EXAMPLE_SCRIPT  := $(CURDIR)/examples/make_example_data.py
 
 # Optional modules a default install must not contain.
@@ -217,10 +218,10 @@ endef
 
 define smoke_newer
 OUT="$$TMP/out_newer" && \
-echo "[smoke] eiger2 call (default profile)" && \
+echo "[smoke] eiger2 call (default: mode win)" && \
 { $$SMOKE_EIGER2 call --betas "$$DATA/betas.tsv" --locations "$$DATA/cpgs.tsv" \
       --out "$$OUT" --quiet; rc=$$?; } && \
-$(smoke_check) --profile newer --axis-mode descriptive
+$(smoke_check) --profile newer --mode win --axis-mode descriptive
 endef
 
 define smoke_matrix
@@ -233,9 +234,9 @@ echo "[smoke] --matrix regions.csv identical to --betas/--locations"
 endef
 
 define smoke_legacy_needs_extra
-echo "[smoke] eiger2 call --legacy without the legacy extra must refuse" && \
+echo "[smoke] eiger2 call --mode adj without the legacy extra must refuse" && \
 { $$SMOKE_EIGER2 call --betas "$$DATA/betas.tsv" --locations "$$DATA/cpgs.tsv" \
-      --out "$$TMP/out_legacy_no_extra" --legacy --quiet 2> "$$TMP/no_extra.err"; \
+      --out "$$TMP/out_legacy_no_extra" --mode adj --quiet 2> "$$TMP/no_extra.err"; \
   rc=$$?; } && \
 if [ "$$rc" -ne 1 ] || ! grep -q "pip install numba scikit-learn" "$$TMP/no_extra.err"; then \
     echo "[smoke] expected exit 1 with the install hint, got $$rc:" >&2; \
@@ -244,12 +245,20 @@ fi && \
 echo "[smoke] refused with the install hint, as documented"
 endef
 
+# Mode adj, then its alias --legacy, which must give identical results as
+# tools/compare_runs.py defines them.
 define smoke_legacy
 OUT="$$TMP/out_legacy" && \
-echo "[smoke] eiger2 call --legacy" && \
+echo "[smoke] eiger2 call --mode adj" && \
+{ $$SMOKE_EIGER2 call --betas "$$DATA/betas.tsv" --locations "$$DATA/cpgs.tsv" \
+      --out "$$OUT" --mode adj --quiet; rc=$$?; } && \
+$(smoke_check) --profile legacy --mode adj && \
+OUT="$$TMP/out_legacy_alias" && \
+echo "[smoke] eiger2 call --legacy (alias of --mode adj)" && \
 { $$SMOKE_EIGER2 call --betas "$$DATA/betas.tsv" --locations "$$DATA/cpgs.tsv" \
       --out "$$OUT" --legacy --quiet; rc=$$?; } && \
-$(smoke_check) --profile legacy
+$(smoke_check) --profile legacy --mode adj && \
+$$SMOKE_PY "$(RUN_COMPARER)" "$$TMP/out_legacy" "$$OUT"
 endef
 
 define smoke_compare

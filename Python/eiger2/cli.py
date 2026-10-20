@@ -8,10 +8,22 @@
     from ``--fdr-replicates`` (default 99) complete rescans of the matrix with
     sample values permuted independently within every CpG row.
 
-``eiger2 call --legacy``
-    The same FDR wrapper around the original covariance statistic
-    (``functions/processing.py``), with row-mean imputation and a fixed
-    threshold of ``--cov-threshold`` (default 0.01).
+``eiger2 call --mode adj``
+    The same FDR wrapper around the original covariance statistic of adjacent
+    CpGs (``functions/processing.py``), with row-mean imputation and a fixed
+    threshold of ``--cov-threshold`` (default 0.01). ``--legacy`` is a
+    supported alias of ``--mode adj``; ``--mode adj`` is preferred.
+
+Modes
+-----
+``--mode win`` (default)  profile ``newer``: a windowed pairwise-complete
+                          statistic (``--statistic``, default correlation;
+                          ``--window``, default 4) with a distant-lag null
+                          threshold (``--null-*``).
+``--mode adj``            profile ``legacy`` (alias ``--legacy``): adjacent-CpG
+                          covariance at a fixed ``--cov-threshold`` on row-mean
+                          imputed values (``--no-impute`` for complete-case);
+                          needs the ``[legacy]`` extra (numba, scikit-learn).
 
 ``eiger2 compare``
     Base-pair overlap between two existing ``regions.csv`` files.
@@ -19,9 +31,9 @@
 Examples
 --------
     eiger2 call --betas betas.tsv --locations cpgs.bed --out results/
-    eiger2 call --betas betas.tsv --locations cpgs.bed --out legacy/ --legacy
+    eiger2 call --betas betas.tsv --locations cpgs.bed --out adj/ --mode adj
     eiger2 compare --regions-a results/regions.csv \\
-        --regions-b legacy/regions.csv --out comparison/
+        --regions-b adj/regions.csv --out comparison/
 
 Inputs
 ------
@@ -69,11 +81,13 @@ from . import __version__
 from .coordination import (
     DEFAULT_FDR_REPLICATES,
     LEGACY,
+    MODES,
     NEWER,
     CandidateThresholdError,
     PermutationScanError,
     RegionFdrConfig,
     call_coordinated_regions,
+    profile_for_mode,
 )
 
 # --------------------------------------------------------------------------
@@ -373,7 +387,8 @@ def _sha256(path: Path) -> str:
 # eiger2 call
 # --------------------------------------------------------------------------
 
-#: Options of the newer profile, and of the legacy profile, with their defaults.
+#: Options of mode win (the newer profile), and of mode adj (the legacy
+#: profile), with their defaults.
 _NEWER_ONLY = {
     "statistic": NEWER.statistic,
     "window": NEWER.window,
@@ -390,20 +405,36 @@ _AXIS_MODES = {
 }
 
 
+def _resolve_mode(args: argparse.Namespace) -> str:
+    """``"adj"`` for ``--mode adj`` or its alias ``--legacy``, else ``"win"``.
+
+    ``--legacy --mode win`` never reaches this point: the parser rejects it.
+    """
+
+    mode = getattr(args, "mode", None)
+    if getattr(args, "legacy", False):
+        if mode not in (None, "adj"):
+            raise SystemExit("[eiger2] error: --legacy is an alias of --mode adj "
+                             f"and cannot be combined with --mode {mode}")
+        return "adj"
+    return mode or "win"
+
+
 def _config_from_args(args: argparse.Namespace) -> RegionFdrConfig:
     """Resolve parsed options to a :class:`RegionFdrConfig`, or exit with a reason."""
 
-    if args.legacy:
+    mode = _resolve_mode(args)
+    if mode == "adj":
         given = [k for k in _NEWER_ONLY if getattr(args, k) is not None]
         if given:
             raise SystemExit(
                 "[eiger2] error: "
                 + ", ".join("--" + k.replace("_", "-") for k in given)
                 + (" applies" if len(given) == 1 else " apply")
-                + " to the newer profile only; --legacy uses the covariance "
-                "statistic at --cov-threshold"
+                + " to --mode win (the newer profile) only; --mode adj "
+                "(--legacy) uses the covariance statistic at --cov-threshold"
             )
-        profile = LEGACY
+        profile = profile_for_mode(mode)
         if args.cov_threshold is not None:
             profile = replace(profile, cov_threshold=args.cov_threshold)
         if args.no_impute:
@@ -415,11 +446,12 @@ def _config_from_args(args: argparse.Namespace) -> RegionFdrConfig:
                 "[eiger2] error: "
                 + ", ".join("--" + k.replace("_", "-") for k in given)
                 + (" applies" if len(given) == 1 else " apply")
-                + " to --legacy only"
+                + " to --mode adj (alias --legacy) only; --mode win (the "
+                "default) uses the distant-lag null threshold"
             )
         overrides = {k: getattr(args, k) for k in _NEWER_ONLY
                      if getattr(args, k) is not None}
-        profile = replace(NEWER, **overrides)
+        profile = replace(profile_for_mode(mode), **overrides)
     shared = {}
     if args.min_cpgs is not None:
         shared["min_cpgs"] = args.min_cpgs
@@ -531,7 +563,8 @@ def command_call(args: argparse.Namespace) -> int:
 
     results = run.manifest["results"]
     status = run.manifest["status"]
-    print(f"[eiger2] caller     : {config.profile.name}")
+    print(f"[eiger2] caller     : {config.profile.name} "
+          f"(mode {config.profile.mode})")
     print(f"[eiger2] candidates : {results['n_candidates']}")
     if status == "discovery_only":
         print("[eiger2] selected   : not computed (--discovery-only: no "
@@ -633,8 +666,8 @@ def command_compare(args: argparse.Namespace) -> int:
     if not (args.regions_a and args.regions_b):
         raise SystemExit(
             "[eiger2] error: compare needs --regions-a and --regions-b (two "
-            "existing regions.csv files). To compare the callers, run "
-            "`eiger2 call` once with and once without --legacy."
+            "existing regions.csv files). To compare the modes, run "
+            "`eiger2 call` once with --mode win and once with --mode adj."
         )
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -688,6 +721,31 @@ RETIRED_OPTIONS: dict[str, str] = {
 }
 
 
+_LEGACY_WITH_WIN = ("--legacy is an alias of --mode adj and cannot be combined "
+                    "with --mode win")
+
+
+class _ModeAction(argparse.Action):
+    """``--mode``: rejects ``--mode win`` together with ``--legacy``."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if values == "win" and getattr(namespace, "legacy", False):
+            parser.error(_LEGACY_WITH_WIN)
+        setattr(namespace, self.dest, values)
+
+
+class _LegacyAction(argparse.Action):
+    """``--legacy``: a silent alias of ``--mode adj``; ``--mode win`` conflicts."""
+
+    def __init__(self, option_strings, dest, **kwargs):
+        super().__init__(option_strings, dest, nargs=0, default=False, **kwargs)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, "mode", None) == "win":
+            parser.error(_LEGACY_WITH_WIN)
+        setattr(namespace, self.dest, True)
+
+
 class _RetiredOption(argparse.Action):
     def __call__(self, parser, namespace, values, option_string=None):
         parser.error(
@@ -730,10 +788,19 @@ def build_parser() -> argparse.ArgumentParser:
                              "samples before analysis (default: keep all)")
 
     fdr = call.add_argument_group("coordination FDR")
-    fdr.add_argument("--legacy", action="store_true",
-                     help="use the original covariance statistic (fixed "
-                          "--cov-threshold, row-mean imputation) inside the same "
-                          "permutation FDR")
+    fdr.add_argument("--mode", choices=sorted(MODES), action=_ModeAction,
+                     default=None,
+                     help="'win' (default): a windowed pairwise-complete "
+                          "statistic (correlation unless --statistic "
+                          "covariance) with a distant-lag null threshold "
+                          "(profile 'newer'); 'adj': the original covariance "
+                          "of adjacent CpGs at a fixed --cov-threshold on "
+                          "row-mean imputed values (profile 'legacy'; needs "
+                          "the [legacy] extra). Both use the same permutation "
+                          "FDR")
+    fdr.add_argument("--legacy", action=_LegacyAction,
+                     help="alias of --mode adj, kept for existing scripts "
+                          "(--mode adj is preferred)")
     fdr.add_argument("--target-fdr", dest="target_fdr", type=float, default=0.05,
                      help="select regions with coordination_qvalue <= this "
                           "(default 0.05)")
@@ -768,29 +835,30 @@ def build_parser() -> argparse.ArgumentParser:
                         help="largest gap in bp between adjacent CpGs of one "
                              "region (default 300)")
     caller.add_argument("--statistic", choices=["correlation", "covariance"],
-                        default=None, help="newer profile statistic "
+                        default=None, help="--mode win: statistic "
                                            "(default correlation)")
     caller.add_argument("--window", type=int, default=None,
-                        help="newer profile: CpGs per co-variation window "
+                        help="--mode win: CpGs per co-variation window "
                              "(default 4)")
     caller.add_argument("--null-quantile", dest="null_quantile", type=float,
                         default=None,
-                        help="newer profile: quantile of the distant-lag null "
+                        help="--mode win: quantile of the distant-lag null "
                              "used as the scan threshold (default 0.995)")
     caller.add_argument("--null-replicates", dest="null_replicates", type=int,
                         default=None,
-                        help="newer profile: internal distant-lag draws per scan "
+                        help="--mode win: internal distant-lag draws per scan "
                              "that set the scan threshold (default 8); not the "
                              "permutation count, which is --fdr-replicates")
     caller.add_argument("--null-min-lag", dest="null_min_lag", type=int,
                         default=None,
-                        help="newer profile: minimum distant lag in CpG rows "
+                        help="--mode win: minimum distant lag in CpG rows "
                              "(default 1000)")
     caller.add_argument("--cov-threshold", dest="cov_threshold", type=float,
                         default=None,
-                        help="--legacy: fixed covariance threshold (default 0.01)")
+                        help="--mode adj: fixed covariance threshold (default "
+                             "0.01)")
     caller.add_argument("--no-impute", dest="no_impute", action="store_true",
-                        help="--legacy: complete-case covariance without "
+                        help="--mode adj: complete-case covariance without "
                              "row-mean imputation (non-default)")
 
     axis = call.add_argument_group("secondary axis annotations")

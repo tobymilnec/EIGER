@@ -286,12 +286,12 @@ def test_profile_specific_options_are_not_silently_ignored():
     args = build_parser().parse_args(
         ["call", "--matrix", "m.tsv", "--out", "o", "--legacy", "--window", "3"]
     )
-    with pytest.raises(SystemExit, match="newer profile only"):
+    with pytest.raises(SystemExit, match=r"--mode win \(the newer profile\) only"):
         cli._config_from_args(args)
     args = build_parser().parse_args(
         ["call", "--matrix", "m.tsv", "--out", "o", "--cov-threshold", "0.02"]
     )
-    with pytest.raises(SystemExit, match="--legacy only"):
+    with pytest.raises(SystemExit, match=r"--mode adj \(alias --legacy\) only"):
         cli._config_from_args(args)
 
 
