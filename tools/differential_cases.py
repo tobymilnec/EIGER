@@ -238,6 +238,13 @@ CASES: list[Case] = [
          requires=("--mode",), group="modes"),
     Case("adj_no_impute_full", "full", B + ADJ + ("--no-impute",),
          group="modes", expect_status="ok"),
+    Case("adj_no_impute_full_mode_adj", "full", B + ADJ + ("--no-impute",),
+         candidate_args=B + ("--mode", "adj", "--no-impute"),
+         requires=("--mode",), group="modes", expect_status="ok"),
+    Case("adj_cov_threshold_002_mode_adj", "base",
+         B + ADJ + ("--cov-threshold", "0.02"),
+         candidate_args=B + ("--mode", "adj", "--cov-threshold", "0.02"),
+         requires=("--mode",), group="modes"),
     Case("adj_cov_threshold_002", "base", B + ADJ + ("--cov-threshold", "0.02"),
          group="modes"),
     # -- statistics

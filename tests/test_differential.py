@@ -127,5 +127,6 @@ def test_differential_against_the_reference(tmp_path):
         "--candidate-python", sys.executable,
         "--candidate-pythonpath", str(ROOT / "Python"),
         "--work", str(tmp_path), "--blas-threads", "1", "--jobs", "4",
+        "--fail-on-skip",
     ])
     assert code == 0

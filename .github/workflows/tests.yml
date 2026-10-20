@@ -106,7 +106,7 @@ jobs:
         run: >
           make differential PYTHON=python
           REFERENCE_PYTHON="$RUNNER_TEMP/ref-v2.2.0/bin/python"
-          DIFFERENTIAL_ARGS="--jobs 4 --work $RUNNER_TEMP/differential"
+          DIFFERENTIAL_ARGS="--jobs 4 --fail-on-skip --work $RUNNER_TEMP/differential"
       - name: Keep the differential outputs of a failed run
         if: failure()
         uses: actions/upload-artifact@v4
