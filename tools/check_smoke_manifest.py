@@ -2,7 +2,8 @@
 """Check a smoke run's outputs against what ``eiger2 call`` documents.
 
     python tools/check_smoke_manifest.py OUT --exit-code 0 \\
-        [--version 2.2.0] [--profile newer|legacy] [--axis-mode descriptive]
+        [--version 2.2.0] [--profile newer|legacy] [--mode win|adj] \\
+        [--axis-mode descriptive]
 
 ``OUT`` is the output directory of one ``eiger2 call``.  Used by the smoke
 targets in the root ``Makefile``, so that a green smoke target means "the run
@@ -23,7 +24,9 @@ What fails the check:
   or below it;
 * axis annotations recorded as affecting primary calls, or inferential axis
   columns filled in the default descriptive mode;
-* an input file recorded without a full SHA-256.
+* an input file recorded without a full SHA-256;
+* with ``--mode``, a top-level ``mode`` other than the one given, or a caller
+  profile that does not belong to it (``win``: ``newer``; ``adj``: ``legacy``).
 """
 
 from __future__ import annotations
@@ -51,6 +54,8 @@ AXIS_COLUMNS = (
 INFERENTIAL_AXIS_COLUMNS = ("axis_pvalue", "axis_qvalue", "axis_supported")
 MISSING = ("", "NA")
 SHA256 = re.compile(r"[0-9a-f]{64}")
+#: The caller profile each mode resolves to (eiger2.MODES).
+MODE_PROFILES = {"win": "newer", "adj": "legacy"}
 
 
 def fail(message: str) -> int:
@@ -94,6 +99,13 @@ def check(args: argparse.Namespace) -> int:
     profile = (manifest.get("profile") or {}).get("name")
     if args.profile and profile != args.profile:
         return fail(f"caller profile is {profile!r}, expected {args.profile!r}")
+    mode = manifest.get("mode")
+    if args.mode:
+        if mode != args.mode:
+            return fail(f"mode is {mode!r}, expected {args.mode!r}")
+        if profile != MODE_PROFILES[args.mode]:
+            return fail(f"mode {args.mode!r} recorded with caller profile "
+                        f"{profile!r}, expected {MODE_PROFILES[args.mode]!r}")
 
     files = (manifest.get("inputs") or {}).get("files") or []
     if not files or not all(
@@ -178,7 +190,7 @@ def check(args: argparse.Namespace) -> int:
 
     ratio = (manifest.get("threshold_ratio") or {}).get("observed_over_mean_permuted")
     print(f"[smoke] {manifest_path}: schema {RUN_SCHEMA}, version "
-          f"{manifest.get('software_version')}, profile {profile}")
+          f"{manifest.get('software_version')}, profile {profile}, mode {mode}")
     print(f"[smoke] status ok: {n_candidates} candidates, {n_selected} selected "
           f"at q <= {target}, {completed}/{requested} permutation scans")
     print(f"[smoke] axis: mode {axis.get('mode')}, {axis.get('n_axes')} axes, "
@@ -198,6 +210,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="require this software_version")
     parser.add_argument("--profile", choices=["newer", "legacy"], default=None,
                         help="require this caller profile")
+    parser.add_argument("--mode", choices=sorted(MODE_PROFILES), default=None,
+                        help="require this top-level mode and its profile")
     parser.add_argument("--axis-mode", default=None,
                         help="require this axis annotation mode")
     args = parser.parse_args(argv)

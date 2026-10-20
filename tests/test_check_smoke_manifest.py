@@ -172,6 +172,28 @@ def test_version_and_profile_expectations_are_enforced(tmp_path, capsys):
     assert "profile" in capsys.readouterr().err
 
 
+def test_mode_expectation_checks_the_mode_and_its_profile(tmp_path, capsys):
+    out = write_run(tmp_path / "run", manifest=dict(MANIFEST, mode="win"))
+    assert run(out, "--mode", "win", "--profile", "newer") == 0
+    assert "mode win" in capsys.readouterr().out
+    assert run(out, "--mode", "adj") == 1
+    assert "mode is 'win', expected 'adj'" in capsys.readouterr().err
+
+    # A v2.2.0 manifest has no top-level mode.
+    out = write_run(tmp_path / "v220", manifest=MANIFEST)
+    assert run(out) == 0
+    capsys.readouterr()
+    assert run(out, "--mode", "win") == 1
+    assert "mode is None" in capsys.readouterr().err
+
+    # The mode must match the profile it resolves to.
+    inconsistent = _mutated(profile__name="legacy")
+    inconsistent["mode"] = "win"
+    out = write_run(tmp_path / "bad", manifest=inconsistent)
+    assert run(out, "--mode", "win") == 1
+    assert "expected 'newer'" in capsys.readouterr().err
+
+
 def test_a_missing_or_invalid_manifest_fails_cleanly(tmp_path, capsys):
     assert run(tmp_path / "absent") == 1
     assert "cannot read" in capsys.readouterr().err
