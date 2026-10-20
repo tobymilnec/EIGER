@@ -23,6 +23,7 @@ SUPPORTED = {
     "CallerProfile",
     "CandidateThresholdError",
     "LEGACY",
+    "MODES",
     "NEWER",
     "PermutationScanError",
     "RegionFdrConfig",
@@ -30,6 +31,7 @@ SUPPORTED = {
     "annotate_axes",
     "call_coordinated_regions",
     "coordination_fdr",
+    "profile_for_mode",
 }
 
 

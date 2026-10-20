@@ -28,16 +28,19 @@ regions of one run -- the whole analysed genomic scope, for one caller profile
 -- form one decision family. There is no stratification by chromosome, length
 or exposure.
 
-Two caller profiles are supported:
+Two caller profiles are supported. Each has a mode name (v2.3.0), the value
+of ``eiger2 call --mode``; the mode is derived from the profile's ``kind`` and
+never stored separately (:data:`MODES`, :func:`profile_for_mode`,
+:attr:`CallerProfile.mode`):
 
-``newer`` (default)
+``newer`` (default; mode ``win``)
     Per-CpG centring, no deflation, window-four pairwise-complete Pearson
     correlation (at least five paired samples), scan threshold = the 0.995
     quantile of a distant-lag null (eight internal lag draws, minimum lag 1,000
     retained CpG rows), regions of at least four CpGs, no failing-edge bridges,
     edges eligible only on one chromosome with ``0 <= next.start - prev.end <=
     300`` bp.
-``legacy``
+``legacy`` (mode ``adj``; ``--legacy`` is an alias of ``--mode adj``)
     The original covariance statistic (``functions.processing.
     covariance_blocks(pairwise=False)``) on row-mean imputed values (an
     all-missing row is filled with 0.5), a fixed threshold of 0.01, and the same
@@ -62,6 +65,7 @@ import time
 import warnings
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
+from types import MappingProxyType
 from typing import Any
 
 import numpy as np
@@ -90,6 +94,7 @@ __all__ = [
     "FDR_FORMULA_VERSION",
     "LEGACY",
     "MASK_MODES",
+    "MODES",
     "NEWER",
     "PROFILES",
     "RUN_SCHEMA",
@@ -104,6 +109,7 @@ __all__ = [
     "call_coordinated_regions",
     "coordination_fdr",
     "permute_rows",
+    "profile_for_mode",
     "permute_rows_into",
     "scan",
     "scan_by_chromosome",
@@ -195,6 +201,23 @@ class CallerProfile:
         elif not math.isfinite(self.cov_threshold):
             raise ValueError("cov_threshold must be finite")
 
+    @property
+    def mode(self) -> str:
+        """The mode name of this profile: ``"adj"`` (legacy) or ``"win"`` (newer).
+
+        Derived from :attr:`kind` and read-only: it is not a dataclass field,
+        so it is not part of ``asdict`` output, equality or the manifest's
+        ``profile`` block.
+        """
+
+        try:
+            return _KIND_TO_MODE[self.kind]
+        except KeyError:
+            raise ValueError(
+                f"profile kind {self.kind!r} has no mode; kind must be "
+                "'newer' or 'legacy'"
+            ) from None
+
     def reference_default(self) -> CallerProfile:
         return NEWER if self.kind == "newer" else LEGACY
 
@@ -208,6 +231,23 @@ NEWER = CallerProfile(name="newer", kind="newer")
 LEGACY = CallerProfile(name="legacy", kind="legacy", cov_threshold=0.01)
 PROFILES = {NEWER.name: NEWER, LEGACY.name: LEGACY}
 REFERENCE_PROFILE_NAMES = {"newer": "newer_nodeflate", "legacy": "legacy_cov010"}
+
+#: Mode names of the two profiles (``eiger2 call --mode``), read-only. ``adj``:
+#: adjacent-CpG covariance at a fixed threshold on row-mean imputed values
+#: (:data:`LEGACY`). ``win``: windowed pairwise-complete statistic with a
+#: distant-lag null threshold (:data:`NEWER`, the default). The names are
+#: approximate: ``win`` with ``window=1`` is adjacent-pair correlation.
+MODES = MappingProxyType({"adj": LEGACY, "win": NEWER})
+_KIND_TO_MODE = {"legacy": "adj", "newer": "win"}
+
+
+def profile_for_mode(mode: str) -> CallerProfile:
+    """The frozen default profile of a mode: ``"adj"`` -> :data:`LEGACY`,
+    ``"win"`` -> :data:`NEWER`. Raises ``ValueError`` for anything else."""
+
+    if isinstance(mode, str) and mode in MODES:
+        return MODES[mode]
+    raise ValueError(f"mode must be one of {sorted(MODES)}; got {mode!r}")
 
 
 def eiger2_config(profile: CallerProfile, seed: int = 1) -> Eiger2Config:
@@ -241,10 +281,10 @@ def _legacy_processing():
         from functions import processing
     except ImportError as exc:  # pragma: no cover - depends on the environment
         raise ImportError(
-            "the legacy profile runs the original implementation in "
-            "functions/processing.py, which needs numba and scikit-learn; "
-            "install them with: pip install numba scikit-learn (or install "
-            "the EIGER wheel with its [legacy] extra)"
+            "--mode adj (alias --legacy; the legacy profile) runs the original "
+            "implementation in functions/processing.py, which needs numba and "
+            "scikit-learn; install them with: pip install numba scikit-learn "
+            "(or install the EIGER wheel with its [legacy] extra)"
         ) from exc
     return processing
 
@@ -1092,6 +1132,8 @@ def call_coordinated_regions(
         "profile": asdict(profile),
         "profile_is_reference_default": profile.is_reference_default(),
         "reference_profile": REFERENCE_PROFILE_NAMES[profile.kind],
+        # v2.3.0: derived from profile.kind; outside identity (compare_runs).
+        "mode": profile.mode,
         "settings": {
             "target_fdr": float(config.target_fdr),
             "fdr_replicates_requested": int(config.fdr_replicates),
