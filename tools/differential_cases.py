@@ -19,9 +19,11 @@ SCOPE): modes, statistics, sample counts at pairwise-summation branch points,
 missing data, all-missing and constant rows, chromosome geometry with
 permutation chunks cut off chromosome boundaries, unsorted input, B = 1 and 3,
 mask-fixed with and without missing data, ``no_candidates``,
-``--discovery-only``, axis annotations on and off, TSV, ``.gz``, ``--matrix``
-and float32 storage. ``.npy`` + ``--samples`` input joins when it exists
-(milestone M3); the low-memory axis block size joins with milestone M4.
+``--discovery-only``, axis annotations on and off, TSV, ``.gz``, ``--matrix``,
+float32 storage, and ``.npy`` + ``--samples`` input written by the candidate's
+``eiger2 convert`` (float64, float32 and uint8 codes; the reference reads the
+text files they were converted from), and the per-row finite counts computed
+in small blocks. The low-memory axis block size joins with milestone M4.
 """
 
 from __future__ import annotations
@@ -61,6 +63,9 @@ class Dataset:
     shuffle_rows: bool = False
     #: also write gzip copies and a single-table --matrix file
     variants: tuple[str, ...] = ()
+    #: decimals of the written betas (2 gives <= 101 distinct values, so
+    #: ``eiger2 convert --codes`` applies)
+    decimals: int = 4
 
 
 DATASETS: dict[str, Dataset] = {
@@ -82,6 +87,8 @@ DATASETS: dict[str, Dataset] = {
                                                       ("chr2", 3_100),
                                                       ("chr3", 7)),
                               shuffle_rows=True),
+    # 2-decimal betas: exact uint8 codes.
+    "base2dp": Dataset(seed=2370, decimals=2),
     # Weak independent noise with no planted blocks: no candidate regions in
     # either mode.
     "noise": Dataset(seed=2360, n_blocks=0, noise_sd=0.01,
@@ -121,7 +128,7 @@ def simulate(spec: Dataset) -> tuple[pd.DataFrame, pd.DataFrame]:
     betas = np.clip(betas, 0.0, 1.0)
     if spec.missing_fraction:
         betas[rng.random(betas.shape) < spec.missing_fraction] = np.nan
-    betas = np.round(betas, 4)
+    betas = np.round(betas, spec.decimals)
 
     if spec.special_rows:
         # Rows inside chr1, away from the planted-block positions' edges.
@@ -148,7 +155,8 @@ def write_dataset(name: str, spec: Dataset, out: Path) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     betas, locations = simulate(spec)
     options = {"sep": "\t", "index": False, "na_rep": "NA"}
-    betas.to_csv(directory / "betas.tsv", float_format="%.4f", **options)
+    float_format = f"%.{spec.decimals}f"
+    betas.to_csv(directory / "betas.tsv", float_format=float_format, **options)
     locations.to_csv(directory / "cpgs.tsv", **options)
     if "gz" in spec.variants:
         for stem in ("betas.tsv", "cpgs.tsv"):
@@ -157,7 +165,7 @@ def write_dataset(name: str, spec: Dataset, out: Path) -> Path:
                 shutil.copyfileobj(src, dst)
     if "matrix" in spec.variants:
         pd.concat([locations, betas], axis=1).to_csv(
-            directory / "matrix.tsv", float_format="%.4f", **options
+            directory / "matrix.tsv", float_format=float_format, **options
         )
     return directory
 
@@ -184,9 +192,19 @@ class Case:
     ``requires`` lists options the candidate's ``eiger2 call --help`` must
     show for the case to run (otherwise it is reported as skipped).
     ``chunk_rows`` forces ``RegionFdrConfig.permutation_chunk_rows`` on both
-    sides (there is no CLI option for it). ``expect_status`` is checked
+    sides (there is no CLI option for it). ``finite_block_rows`` forces the
+    block size of the per-row finite counts (``FINITE_BLOCK_ROWS``; a no-op
+    on v2.2.0, which counts in one go). ``expect_status`` is checked
     against the reference manifest so a case cannot silently stop exercising
     what it is named after.
+
+    ``convert`` (``.npy`` cases): the candidate's ``eiger2 convert`` runs on
+    the case's ``inputs`` with these extra options, and the candidate then
+    reads its output (``--betas X.npy`` or ``X.codes.npy --lut X.lut.npy``,
+    ``--samples X.samples.tsv``, and ``X.locations.tsv`` or, with
+    ``npy_locations="source"``, the original coordinate file). The reference
+    reads the text inputs, and the runs are compared with
+    ``compare_runs --converted-inputs``.
     """
 
     name: str
@@ -197,6 +215,9 @@ class Case:
     requires: tuple[str, ...] = ()
     chunk_rows: int | None = None
     expect_status: str | None = None
+    finite_block_rows: int | None = None
+    convert: tuple[str, ...] | None = None
+    npy_locations: str = "converted"
     group: str = ""
     tags: tuple[str, ...] = field(default_factory=tuple)
 
@@ -205,6 +226,7 @@ class Case:
 
 
 B = ("--fdr-replicates", "3")
+NPY = ("--samples",)
 ADJ = ("--legacy",)
 NULLS = ("--save-null-scores",)
 
@@ -290,7 +312,69 @@ CASES: list[Case] = [
          candidate_args=B + ("--mode", "adj", "--coordinate-system", "0-based"),
          requires=("--mode", "--coordinate-system"), group="input"),
     *_both("float32", "base", ("--storage-dtype", "float32"), group="input"),
+    # .npy from eiger2 convert (V3-09); the reference reads the text inputs
+    *_both("npy", "base", convert=(), requires=NPY, group="input"),
+    Case("win_npy_source_locations", "base", B, convert=(),
+         npy_locations="source", requires=NPY, group="input"),
+    Case("win_npy_from_gz", "base", B, inputs="gz", convert=(), requires=NPY,
+         group="input"),
+    Case("win_npy_from_matrix", "base", B, inputs="matrix", convert=(),
+         requires=NPY, group="input"),
+    *_both("npy_float32", "base", ("--storage-dtype", "float32"),
+           convert=("--storage-dtype", "float32"), requires=NPY, group="input"),
+    Case("win_npy_float64_stored_float32", "base",
+         B + ("--storage-dtype", "float32"), convert=(), requires=NPY,
+         group="input"),
+    *_both("npy_codes", "base2dp", convert=("--codes",), requires=NPY,
+           group="input"),
+    Case("win_npy_codes_float32", "base2dp", B + ("--storage-dtype", "float32"),
+         convert=("--codes", "--storage-dtype", "float32"), requires=NPY,
+         group="input"),
+    *_both("npy_special_rows", "special", convert=(), requires=NPY,
+           group="input"),
+    *_both("npy_geom3_unsorted_chunk1000", "geom3_unsorted", convert=(),
+           chunk_rows=1_000, requires=NPY, group="input"),
+    *_both("npy_mask_fixed_full", "full", ("--mask-mode", "mask-fixed"),
+           convert=(), requires=NPY, group="input"),
+    # per-row finite counts in blocks of 7 rows (V3-09)
+    *_both("finite_blocks7_geom3", "geom3", finite_block_rows=7,
+           chunk_rows=1_000, group="input"),
+    *_both("finite_blocks7_mask_fixed_full", "full",
+           ("--mask-mode", "mask-fixed"), finite_block_rows=7, group="input"),
+    *_both("finite_blocks7_min_sample_fraction", "special",
+           ("--min-sample-fraction", "0.5"), finite_block_rows=7,
+           group="input"),
 ]
+
+
+def convert_key(case: Case) -> str:
+    """Directory name of a ``.npy`` case's conversion (shared between cases)."""
+
+    options = "".join(a.strip("-").replace("-", "") for a in case.convert or ())
+    return f"{case.inputs}_{options or 'plain'}"
+
+
+def converted_dir(case: Case, data_dir: Path) -> Path:
+    return data_dir / case.dataset / "converted" / convert_key(case)
+
+
+def candidate_input_args(case: Case, data_dir: Path) -> list[str]:
+    """The candidate's inputs: the text inputs, or a case's converted files."""
+
+    if case.convert is None:
+        return input_args(case, data_dir)
+    directory = converted_dir(case, data_dir)
+    if "--codes" in case.convert:
+        betas = ["--betas", str(directory / "betas.codes.npy"),
+                 "--lut", str(directory / "betas.lut.npy")]
+    else:
+        betas = ["--betas", str(directory / "betas.npy")]
+    if case.npy_locations == "source":
+        locations = input_args(case, data_dir)[-1]
+    else:
+        locations = str(directory / "betas.locations.tsv")
+    return [*betas, "--samples", str(directory / "betas.samples.tsv"),
+            "--locations", locations]
 
 
 def input_args(case: Case, data_dir: Path) -> list[str]:
@@ -317,6 +401,8 @@ def check_case_list() -> None:
         if case.inputs != "tsv" and case.inputs not in DATASETS[case.dataset].variants:
             raise ValueError(f"{case.name}: dataset {case.dataset} has no "
                              f"{case.inputs} variant")
+        if case.npy_locations == "source" and case.inputs == "matrix":
+            raise ValueError(f"{case.name}: --matrix has no separate locations")
 
 
 check_case_list()

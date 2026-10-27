@@ -50,7 +50,7 @@ def test_public_api_is_exactly_the_supported_workflow():
 
 @pytest.mark.parametrize("module", ["eiger2.core", "eiger2.coordination",
                                     "eiger2.axis", "eiger2.io",
-                                    "eiger2.execution"])
+                                    "eiger2.execution", "eiger2.convert"])
 def test_module_star_imports_resolve(module):
     mod = importlib.import_module(module)
     namespace: dict = {}

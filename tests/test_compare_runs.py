@@ -335,3 +335,72 @@ def test_script_runs_standalone(pair):
     result = subprocess.run([sys.executable, str(TOOL), str(reference),
                              str(candidate)], capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def _as_converted(manifest: dict, verified: bool = True) -> None:
+    """Make a candidate manifest look like a run on eiger2 convert output."""
+
+    sources = [dict(entry) for entry in manifest["inputs"]["files"]]
+    manifest["inputs"]["files"] = [
+        {"path": "/c/x.npy", "sha256": "e" * 64},
+        {"path": "/c/x.samples.tsv", "sha256": "f" * 64},
+        {"path": "/c/x.locations.tsv", "sha256": "0" * 64},
+    ]
+    manifest["inputs"]["converted_from"] = {
+        "record": {"path": "/c/x.convert.json", "sha256": "1" * 64},
+        "source_files": sources,
+        "storage_dtype": "float64",
+        "verified": {"x.npy": True, "x.samples.tsv": verified,
+                     "x.locations.tsv": True},
+    }
+
+
+def test_converted_inputs_check_the_conversion_chain(tool, pair, capsys):
+    reference, candidate = pair
+    _edit_manifest(candidate, _as_converted)
+    assert tool.compare_runs(reference, candidate, converted_inputs=True) == []
+    assert tool.main([str(reference), str(candidate), "--converted-inputs"]) == 0
+    # Without the option the input files differ; converted_from is additive.
+    differences = tool.compare_runs(reference, candidate)
+    assert differences[0] == "manifest.inputs.files: list length 2 vs 3"
+    assert not any("converted_from" in d for d in differences)
+
+
+def test_converted_inputs_from_other_sources_are_a_difference(tool, pair):
+    reference, candidate = pair
+
+    def other_source(m):
+        _as_converted(m)
+        m["inputs"]["converted_from"]["source_files"][1]["sha256"] = "9" * 64
+
+    _edit_manifest(candidate, other_source)
+    differences = tool.compare_runs(reference, candidate, converted_inputs=True)
+    assert len(differences) == 1
+    assert "converted from other files" in differences[0]
+
+
+def test_converted_inputs_must_be_verified(tool, pair):
+    reference, candidate = pair
+    _edit_manifest(candidate, lambda m: _as_converted(m, verified=False))
+    differences = tool.compare_runs(reference, candidate, converted_inputs=True)
+    assert len(differences) == 1 and ".verified" in differences[0]
+
+
+def test_converted_inputs_require_converted_from(tool, pair):
+    reference, candidate = pair
+    differences = tool.compare_runs(reference, candidate, converted_inputs=True)
+    assert differences == ["manifest.inputs.converted_from: absent from the "
+                           "candidate; it did not read files written by eiger2 "
+                           "convert"]
+
+
+def test_converted_inputs_still_compare_everything_else(tool, pair):
+    reference, candidate = pair
+
+    def converted_and_changed(m):
+        _as_converted(m)
+        m["inputs"]["n_rows"] = 11
+
+    _edit_manifest(candidate, converted_and_changed)
+    assert tool.compare_runs(reference, candidate, converted_inputs=True) == [
+        "manifest.inputs.n_rows: 10 vs 11"]

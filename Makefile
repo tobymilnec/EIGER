@@ -188,6 +188,7 @@ wheel-gate: ## The full installed-wheel gate: build, audit, default and legacy i
 	$(smoke_inputs) && \
 	$(smoke_newer) && \
 	$(smoke_matrix) && \
+	$(smoke_convert) && \
 	$(smoke_legacy_needs_extra) && \
 	$(call wheel_legacy_extra,wheel-gate) && \
 	$(call wheel_imports,wheel-gate,--legacy) && \
@@ -231,6 +232,22 @@ echo "[smoke] eiger2 call --matrix (single-table input)" && \
 $(smoke_check) --profile newer && \
 cmp -s "$$OUT/regions.csv" "$$TMP/out_newer/regions.csv" && \
 echo "[smoke] --matrix regions.csv identical to --betas/--locations"
+endef
+
+# eiger2 convert, then eiger2 call on its .npy output: identical to the text
+# run as tools/compare_runs.py defines it (--converted-inputs checks that the
+# .npy was converted from the same text files).
+define smoke_convert
+echo "[smoke] eiger2 convert, then eiger2 call --betas X.npy" && \
+$$SMOKE_EIGER2 convert --betas "$$DATA/betas.tsv" --locations "$$DATA/cpgs.tsv" \
+    --out "$$TMP/converted/betas.npy" > /dev/null && \
+OUT="$$TMP/out_npy" && \
+{ $$SMOKE_EIGER2 call --betas "$$TMP/converted/betas.npy" \
+      --samples "$$TMP/converted/betas.samples.tsv" \
+      --locations "$$TMP/converted/betas.locations.tsv" --out "$$OUT" --quiet; \
+  rc=$$?; } && \
+$(smoke_check) --profile newer --mode win && \
+$$SMOKE_PY "$(RUN_COMPARER)" --converted-inputs "$$TMP/out_newer" "$$OUT"
 endef
 
 define smoke_legacy_needs_extra
@@ -291,6 +308,7 @@ smoke: ## Every documented command over one generated temporary input
 	$(smoke_inputs) && \
 	$(smoke_newer) && \
 	$(smoke_matrix) && \
+	$(smoke_convert) && \
 	$(smoke_legacy) && \
 	$(smoke_compare)
 

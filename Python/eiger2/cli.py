@@ -28,12 +28,20 @@ Modes
 ``eiger2 compare``
     Base-pair overlap between two existing ``regions.csv`` files.
 
+``eiger2 convert``
+    Parse a text matrix once and save it as ``.npy`` (plus its sample list,
+    coordinates and provenance) for faster ``eiger2 call --betas X.npy`` runs
+    on the same values bit for bit; ``--codes`` adds exact uint8 codes.
+
 Examples
 --------
     eiger2 call --betas betas.tsv --locations cpgs.bed --out results/
     eiger2 call --betas betas.tsv --locations cpgs.bed --out adj/ --mode adj
     eiger2 compare --regions-a results/regions.csv \\
         --regions-b adj/regions.csv --out comparison/
+    eiger2 convert --betas betas.tsv --locations cpgs.bed --out betas.npy
+    eiger2 call --betas betas.npy --samples betas.samples.tsv \\
+        --locations betas.locations.tsv --out results/
 
 Inputs
 ------
@@ -42,6 +50,9 @@ Inputs
 ``--locations``  ``chr``, ``start`` (and optionally ``end``) per CpG, in the
                  same order as ``--betas``; or ``--matrix`` for one table with
                  coordinate columns and sample columns.
+``--betas X.npy`` a matrix saved by ``eiger2 convert`` (float64, float32 or
+                 uint8 codes with ``--lut``), with ``--samples`` naming its
+                 columns.
 ``--coordinate-system``  ``1-based``, ``0-based`` or ``unspecified`` (default):
                  what the coordinates mean. Recorded in the manifest only;
                  coordinates are always used as given.
@@ -81,6 +92,16 @@ import numpy as np
 import pandas as pd
 
 from . import __version__
+from .convert import (
+    CONVERT_FORMAT,
+    ConvertError,
+    build_codes,
+    convert_paths,
+    converted_from,
+    load_npy_matrix,
+    read_samples,
+    write_samples,
+)
 from .coordination import (
     COORDINATE_SYSTEMS,
     DEFAULT_FDR_REPLICATES,
@@ -92,6 +113,7 @@ from .coordination import (
     RegionFdrConfig,
     call_coordinated_regions,
     profile_for_mode,
+    samples_sha256,
 )
 
 # --------------------------------------------------------------------------
@@ -280,6 +302,52 @@ def load_matrix_file(
     ]
 
 
+def _load_locations(path: Path, no_header: bool = False) -> pd.DataFrame:
+    """``--locations`` read and standardised to ``chr/start/end``."""
+
+    raw = _read_table(path, header=None if no_header else "infer")
+    if no_header:
+        raw.columns = ["chr", "start", "end"][: raw.shape[1]] + list(
+            raw.columns[3:]
+        )
+    return _standardise_locations(raw, "--locations")
+
+
+def load_npy_inputs(
+    betas_path: Path,
+    locations_path: Path,
+    samples_path: Path,
+    *,
+    lut_path: Path | None = None,
+    storage_dtype: str = "float64",
+    locations_no_header: bool = False,
+) -> tuple[np.ndarray, pd.DataFrame, list[str]]:
+    """Read a ``.npy`` matrix, its ``--samples`` list and its coordinates."""
+
+    try:
+        matrix = load_npy_matrix(betas_path, lut_path=lut_path,
+                                 storage_dtype=storage_dtype)
+        samples = read_samples(samples_path)
+    except ConvertError as exc:
+        raise SystemExit(f"[eiger2] error: {exc}") from None
+    if len(samples) != matrix.shape[1]:
+        raise SystemExit(
+            f"[eiger2] error: --samples {samples_path} lists {len(samples)} "
+            f"names but --betas {betas_path} has {matrix.shape[1]} columns"
+        )
+    locations = _load_locations(locations_path, locations_no_header)
+    if matrix.shape[0] != len(locations):
+        raise SystemExit(
+            f"--betas has {matrix.shape[0]} rows and --locations has "
+            f"{len(locations)}; they must correspond row for row."
+        )
+    return _validate(matrix, locations, samples)
+
+
+def _is_npy(path: Path) -> bool:
+    return path.name.lower().endswith(".npy")
+
+
 def load_inputs(
     betas_path: Path,
     locations_path: Path,
@@ -289,14 +357,7 @@ def load_inputs(
     """Read the matrix and coordinates, validating that they correspond."""
 
     betas = _read_table(betas_path)
-    raw = _read_table(
-        locations_path, header=None if locations_no_header else "infer"
-    )
-    if locations_no_header:
-        raw.columns = ["chr", "start", "end"][: raw.shape[1]] + list(
-            raw.columns[3:]
-        )
-    locations = _standardise_locations(raw, "--locations")
+    locations = _load_locations(locations_path, locations_no_header)
 
     # drop any coordinate columns that leaked into the matrix
     drop = [c for c in betas.columns if str(c).lower() in COORDINATE_NAMES]
@@ -362,8 +423,16 @@ def _require_file(path: Path, option: str) -> Path:
 
 
 def _resolve_inputs(args: argparse.Namespace):
-    """Accept either ``--matrix`` or ``--betas`` + ``--locations``."""
+    """Accept ``--matrix``, or ``--betas`` + ``--locations`` (text or ``.npy``)."""
 
+    samples_option = getattr(args, "samples", None)
+    lut_option = getattr(args, "lut", None)
+    npy = bool(args.betas) and _is_npy(Path(args.betas))
+    if (samples_option or lut_option) and not npy:
+        raise SystemExit(
+            "[eiger2] error: --samples and --lut apply to a .npy --betas only; "
+            "a text matrix names its samples in its header"
+        )
     if args.matrix:
         if args.betas or args.locations:
             raise SystemExit(
@@ -382,6 +451,25 @@ def _resolve_inputs(args: argparse.Namespace):
         )
     betas_path = _require_file(Path(args.betas), "--betas")
     locations_path = _require_file(Path(args.locations), "--locations")
+    if npy:
+        if not samples_option:
+            raise SystemExit(
+                f"[eiger2] error: --betas {betas_path} is a .npy matrix, which "
+                f"has no sample names; pass --samples (a TSV with a 'sample' "
+                f"column, such as the X.samples.tsv eiger2 convert writes)"
+            )
+        samples_path = _require_file(Path(samples_option), "--samples")
+        lut_path = _require_file(Path(lut_option), "--lut") if lut_option else None
+        paths = [betas_path, *([lut_path] if lut_path else []), samples_path,
+                 locations_path]
+        return (
+            *load_npy_inputs(betas_path, locations_path, samples_path,
+                             lut_path=lut_path,
+                             storage_dtype=getattr(args, "storage_dtype",
+                                                   "float64"),
+                             locations_no_header=args.locations_no_header),
+            paths,
+        )
     return (
         *load_inputs(betas_path, locations_path,
                      locations_no_header=args.locations_no_header),
@@ -520,8 +608,9 @@ def command_call(args: argparse.Namespace) -> int:
     matrix, locations, samples, input_paths = _resolve_inputs(args)
     n_rows, n_samples = matrix.shape
     if config.storage_dtype == "float32":
-        # Convert before the call so the parsed float64 copy can be freed.
-        matrix = matrix.astype(np.float32)
+        # Convert before the call so the parsed float64 copy can be freed. A
+        # float32 .npy input is already float32 and is not copied.
+        matrix = matrix.astype(np.float32, copy=False)
     say = (lambda _m: None) if args.quiet else (
         lambda m: print(f"[eiger2] {m}", file=sys.stderr, flush=True)
     )
@@ -553,6 +642,11 @@ def command_call(args: argparse.Namespace) -> int:
         written.append("null_region_scores.npz")
     written.append("run_manifest.json")
 
+    digests = {p: _sha256(p) for p in input_paths}
+    try:
+        provenance = converted_from(digests)
+    except ConvertError as exc:
+        provenance = {"error": str(exc)}
     manifest = {
         "run_schema": run.manifest["run_schema"],
         "software_version": __version__,
@@ -563,11 +657,13 @@ def command_call(args: argparse.Namespace) -> int:
             "package_path": str(Path(__file__).resolve().parent),
         },
         "inputs": {
-            "files": [{"path": str(p), "sha256": _sha256(p)} for p in input_paths],
+            "files": [{"path": str(p), "sha256": digests[p]} for p in input_paths],
             "n_rows": int(n_rows),
             "n_samples": int(n_samples),
             # v2.3.0: inputs.samples and inputs.samples_sha256 (V3-21).
             **run.manifest.get("inputs", {}),
+            # v2.3.0: the source of inputs written by eiger2 convert (V3-09).
+            **({"converted_from": provenance} if provenance else {}),
         },
         "resolved_configuration": config.to_dict(),
         "environment": _environment(),
@@ -596,6 +692,104 @@ def command_call(args: argparse.Namespace) -> int:
         print(f"[eiger2] axes       : {axis.get('n_axes')} "
               f"({axis['inference_label']})")
     print(f"[eiger2] written to : {out}")
+    return 0
+
+
+# --------------------------------------------------------------------------
+# eiger2 convert
+# --------------------------------------------------------------------------
+
+
+def command_convert(args: argparse.Namespace) -> int:
+    """Parse a text input once and save it for ``eiger2 call --betas X.npy``.
+
+    The input is read by the very functions ``eiger2 call`` uses, so the saved
+    values are the ones a text-input run analyses (V3-09). Nothing is written
+    until the input has been read and, with ``--codes``, the codes proven
+    exact.
+    """
+
+    out = Path(args.out)
+    if not _is_npy(out) or out.name.lower().endswith(".codes.npy"):
+        raise SystemExit("[eiger2] error: --out must name the .npy matrix to "
+                         "write, for example --out betas.npy")
+    if args.betas and _is_npy(Path(args.betas)):
+        raise SystemExit(f"[eiger2] error: --betas {args.betas} is already a "
+                         f".npy matrix")
+    paths = convert_paths(out)
+    roles = ["matrix", "samples", "locations", "record"]
+    if args.codes:
+        roles += ["codes", "lut"]
+    existing = [str(paths[role]) for role in roles if paths[role].exists()]
+    if existing and not args.force:
+        raise SystemExit(f"[eiger2] error: would overwrite {', '.join(existing)}; "
+                         f"pass --force to replace")
+
+    matrix, locations, samples, input_paths = _resolve_inputs(args)
+    # The conversion eiger2 call applies in memory (astype), so a float32 file
+    # holds exactly what a --storage-dtype float32 run analyses.
+    stored = np.ascontiguousarray(matrix, dtype=np.dtype(args.storage_dtype))
+    del matrix
+    codes = lut = None
+    if args.codes:
+        result = build_codes(stored)
+        if isinstance(result, str):
+            raise SystemExit(f"[eiger2] error: --codes: {result}. Convert "
+                             f"without --codes; {paths['matrix'].name} alone "
+                             f"is exact")
+        codes, lut = result
+
+    paths["matrix"].parent.mkdir(parents=True, exist_ok=True)
+    np.save(paths["matrix"], stored)
+    write_samples(paths["samples"], samples)
+    locations.to_csv(paths["locations"], sep="\t", index=False)
+    if codes is not None:
+        np.save(paths["codes"], codes)
+        np.save(paths["lut"], lut)
+    # The sample list and coordinates must read back as they were parsed.
+    if (read_samples(paths["samples"]) != samples
+            or not _load_locations(paths["locations"]).equals(locations)):
+        for role in roles:
+            paths[role].unlink(missing_ok=True)
+        raise SystemExit(
+            "[eiger2] error: the sample names or coordinates do not read back "
+            "identically from TSV; nothing was written. Run eiger2 call on the "
+            "text input instead"
+        )
+
+    n_distinct = int((~np.isnan(lut)).sum()) if lut is not None else None
+    written = [role for role in roles if role != "record"]
+    record = {
+        "format": CONVERT_FORMAT,
+        "software_version": __version__,
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "command": " ".join(sys.argv),
+        "source": {
+            "files": [{"path": str(p), "sha256": _sha256(p)} for p in input_paths],
+            "n_rows": int(stored.shape[0]),
+            "n_samples": int(stored.shape[1]),
+            "samples_sha256": samples_sha256(samples),
+        },
+        "storage_dtype": args.storage_dtype,
+        "dtype": str(stored.dtype),
+        "shape": [int(n) for n in stored.shape],
+        "codes": {"written": codes is not None, "n_distinct_values": n_distinct},
+        "outputs": {role: {"file": paths[role].name,
+                           "sha256": _sha256(paths[role])} for role in written},
+    }
+    paths["record"].write_text(json.dumps(record, indent=2))
+
+    print(f"[eiger2] converted  : {stored.shape[0]} CpGs x {stored.shape[1]} "
+          f"samples, {stored.dtype}")
+    for role in roles:
+        print(f"[eiger2] {role:11s}: {paths[role]}")
+    betas = paths["codes"] if codes is not None else paths["matrix"]
+    lut_option = f" --lut {paths['lut']}" if codes is not None else ""
+    dtype_option = (" --storage-dtype float32"
+                    if args.storage_dtype == "float32" else "")
+    print(f"[eiger2] use with   : eiger2 call --betas {betas}{lut_option} "
+          f"--samples {paths['samples']} --locations {paths['locations']}"
+          f"{dtype_option} --out ...")
     return 0
 
 
@@ -791,13 +985,23 @@ def build_parser() -> argparse.ArgumentParser:
                         help="single table with coordinate columns AND samples "
                              "(chr, start[, end/strand], then one column per "
                              "sample). Use instead of --betas/--locations.")
-    inputs.add_argument("--betas", help="CpG-by-sample matrix, no coordinates")
+    inputs.add_argument("--betas",
+                        help="CpG-by-sample matrix, no coordinates: a TSV/CSV "
+                             "(optionally .gz), or a .npy from eiger2 convert "
+                             "(then also --samples)")
     inputs.add_argument("--locations",
                         help="coordinates for --betas: chr/start[/end], or a "
                              "headerless 3-column BED")
     inputs.add_argument("--locations-no-header", dest="locations_no_header",
                         action="store_true",
                         help="the coordinate file has no header row")
+    inputs.add_argument("--samples",
+                        help="with a .npy --betas: a TSV whose 'sample' column "
+                             "names the matrix columns in order (X.samples.tsv "
+                             "from eiger2 convert)")
+    inputs.add_argument("--lut",
+                        help="with uint8 codes as --betas (X.codes.npy): their "
+                             "lookup table, X.lut.npy")
     inputs.add_argument("--coordinate-system", dest="coordinate_system",
                         choices=list(COORDINATE_SYSTEMS), default="unspecified",
                         help="what the input coordinates mean: '1-based', "
@@ -920,6 +1124,39 @@ def build_parser() -> argparse.ArgumentParser:
         retired.add_argument(option, action=_RetiredOption, nargs="?",
                              help=argparse.SUPPRESS)
     call.set_defaults(func=command_call)
+
+    convert = sub.add_parser(
+        "convert", help="save a text matrix as .npy for faster eiger2 call runs",
+        description="Parse --betas/--locations (or --matrix) exactly as eiger2 "
+                    "call does and save the values as X.npy, with "
+                    "X.samples.tsv, X.locations.tsv and X.convert.json "
+                    "(provenance). eiger2 call --betas X.npy --samples "
+                    "X.samples.tsv --locations X.locations.tsv then analyses "
+                    "the same values bit for bit.",
+    )
+    convert.add_argument("--matrix",
+                         help="single table with coordinate columns AND samples")
+    convert.add_argument("--betas", help="CpG-by-sample text matrix")
+    convert.add_argument("--locations", help="coordinates for --betas")
+    convert.add_argument("--locations-no-header", dest="locations_no_header",
+                         action="store_true",
+                         help="the coordinate file has no header row")
+    convert.add_argument("--out", required=True,
+                         help="the .npy matrix to write, e.g. betas.npy; the "
+                              "other files take its name (betas.samples.tsv, "
+                              "...)")
+    convert.add_argument("--storage-dtype", dest="storage_dtype",
+                         choices=["float64", "float32"], default="float64",
+                         help="'float64' (default); 'float32' halves the file "
+                              "and must then be called with --storage-dtype "
+                              "float32")
+    convert.add_argument("--codes", action="store_true",
+                         help="also write uint8 codes X.codes.npy and their "
+                              "lookup table X.lut.npy; refused unless exact "
+                              "(at most 255 distinct values)")
+    convert.add_argument("--force", action="store_true",
+                         help="replace existing output files")
+    convert.set_defaults(func=command_convert)
 
     compare = sub.add_parser(
         "compare", help="overlap of two existing regions.csv files",

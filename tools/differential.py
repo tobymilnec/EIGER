@@ -110,14 +110,19 @@ def candidate_help(python: str, pythonpath: str | None, cwd: Path) -> str:
 
 
 def run_eiger(python: str, args: list[str], out: Path, *, chunk_rows: int | None,
-              blas_threads: str, pythonpath: str | None, cwd: Path) -> dict:
+              blas_threads: str, pythonpath: str | None, cwd: Path,
+              finite_block_rows: int | None = None) -> dict:
     out.parent.mkdir(parents=True, exist_ok=True)
-    if chunk_rows is None:
+    if chunk_rows is None and finite_block_rows is None:
         command = [python, "-m", "eiger2.cli", "call", *args, "--out", str(out)]
     else:
-        command = [python, str(HERE / "differential_driver.py"),
-                   "--chunk-rows", str(chunk_rows), "--", "call", *args,
-                   "--out", str(out)]
+        forced = []
+        if chunk_rows is not None:
+            forced += ["--chunk-rows", str(chunk_rows)]
+        if finite_block_rows is not None:
+            forced += ["--finite-block-rows", str(finite_block_rows)]
+        command = [python, str(HERE / "differential_driver.py"), *forced,
+                   "--", "call", *args, "--out", str(out)]
     started = time.perf_counter()
     result = subprocess.run(command, capture_output=True, text=True, cwd=cwd,
                             env=clean_environment(blas_threads, pythonpath))
@@ -125,6 +130,32 @@ def run_eiger(python: str, args: list[str], out: Path, *, chunk_rows: int | None
     (out.parent / f"{out.name}.stderr").write_text(result.stderr)
     return {"exit": result.returncode, "seconds": time.perf_counter() - started,
             "stderr_tail": result.stderr.strip().splitlines()[-3:]}
+
+
+def convert_inputs(cases, options, data_dir: Path, runs_dir: Path,
+                   help_text: str) -> None:
+    """Run the candidate's ``eiger2 convert`` once for every ``.npy`` case input."""
+
+    done: set[Path] = set()
+    for case in cases:
+        if case.convert is None or any(o not in help_text for o in case.requires):
+            continue
+        directory = cases_module.converted_dir(case, data_dir)
+        if directory in done:
+            continue
+        done.add(directory)
+        directory.mkdir(parents=True, exist_ok=True)
+        command = [options.candidate_python, "-m", "eiger2.cli", "convert",
+                   *cases_module.input_args(case, data_dir), *case.convert,
+                   "--out", str(directory / "betas.npy"), "--force"]
+        result = subprocess.run(command, capture_output=True, text=True,
+                                cwd=runs_dir,
+                                env=clean_environment("1",
+                                                      options.candidate_pythonpath))
+        (directory / "convert.log").write_text(result.stdout + result.stderr)
+        state = "ok" if result.returncode == 0 else f"FAILED ({result.returncode})"
+        print(f"[differential] convert {case.dataset}/{directory.name}: {state}",
+              flush=True)
 
 
 def run_case(case, blas: str, options, data_dir: Path, runs_dir: Path,
@@ -136,12 +167,18 @@ def run_case(case, blas: str, options, data_dir: Path, runs_dir: Path,
                       detail=f"candidate has no {', '.join(missing)}")
         return record
     base = runs_dir / f"blas-{blas}" / case.name
+    if case.convert is not None and not cases_module.converted_dir(
+            case, data_dir).joinpath("betas.convert.json").is_file():
+        record.update(outcome="ERROR", detail="eiger2 convert failed for this "
+                      "case's inputs (see the conversion log)")
+        return record
     inputs = cases_module.input_args(case, data_dir)
+    cand_inputs = cases_module.candidate_input_args(case, data_dir)
     common = {"chunk_rows": case.chunk_rows, "blas_threads": blas,
-              "cwd": runs_dir}
+              "cwd": runs_dir, "finite_block_rows": case.finite_block_rows}
     ref = run_eiger(options.reference_python, inputs + list(case.args),
                     base / "reference", pythonpath=None, **common)
-    cand = run_eiger(options.candidate_python, inputs + list(case.cand_args()),
+    cand = run_eiger(options.candidate_python, cand_inputs + list(case.cand_args()),
                      base / "candidate", pythonpath=options.candidate_pythonpath,
                      **common)
     record["seconds"] = round(ref["seconds"] + cand["seconds"], 2)
@@ -157,7 +194,10 @@ def run_case(case, blas: str, options, data_dir: Path, runs_dir: Path,
     status = json.loads((base / "reference" / "run_manifest.json").read_text())[
         "status"]
     record["status"] = status
-    differences = compare_runs.compare_runs(base / "reference", base / "candidate")
+    differences = compare_runs.compare_runs(
+        base / "reference", base / "candidate",
+        converted_inputs=case.convert is not None,
+    )
     if case.expect_status and status != case.expect_status:
         differences = [f"case invalid: reference status {status!r}, case expects "
                        f"{case.expect_status!r}", *differences]
@@ -240,6 +280,7 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("[differential] no case matches --cases")
     help_text = candidate_help(options.candidate_python,
                                options.candidate_pythonpath, runs_dir)
+    convert_inputs(selected, options, data_dir, runs_dir, help_text)
     settings = [s.strip() for s in options.blas_threads.split(",") if s.strip()]
     jobs = [(case, blas) for blas in settings for case in selected]
     print(f"[differential] {len(selected)} cases x BLAS threads {settings}; "

@@ -2,6 +2,7 @@
 """Decide whether two ``eiger2 call`` output directories are identical.
 
     python tools/compare_runs.py REFERENCE_DIR CANDIDATE_DIR [--max-report N]
+        [--converted-inputs]
 
 This script is the single operational definition of "identical results" for
 EIGER releases (release spec v2.3.0, review finding V3-02). A candidate run is
@@ -25,10 +26,18 @@ identical to a reference run when all of the following hold:
     ``execution``, ``memory`` and ``reproducibility``;
   - additive (ignored when only the candidate has them, compared when both
     do, a difference when only the reference has them): ``inputs.samples``,
-    ``inputs.samples_sha256`` and any other ``inputs.samples*`` key, and
-    ``input.coordinate_system``;
+    ``inputs.samples_sha256`` and any other ``inputs.samples*`` key,
+    ``inputs.converted_from``, and ``input.coordinate_system``;
   - ``outputs``: the candidate may list additional files, but every
     reference entry must appear in the candidate in the same relative order.
+
+``--converted-inputs`` is for a candidate that read the output of ``eiger2
+convert`` (``.npy``) while the reference read the text files it was converted
+from. ``inputs.files`` then legitimately differs, and is replaced by a check
+of the conversion chain: the candidate's ``inputs.converted_from.source_files``
+must have the same SHA-256 values, in order, as the reference's
+``inputs.files``, and every entry of ``inputs.converted_from.verified`` must
+be true (each converted file read is the one ``eiger2 convert`` wrote).
 
 Everything else is compared, including ``settings``, ``profile``,
 ``reference_profile``, ``input``, ``observed_scan``, ``permutations``,
@@ -78,6 +87,7 @@ NEW_TOP_LEVEL_BLOCKS = ("mode", "execution", "memory", "reproducibility")
 #: the candidate has them.
 ADDITIVE_KEYS = (
     ("inputs", "samples"),          # inputs.samples, inputs.samples_sha256, ...
+    ("inputs", "converted_from"),
     ("input", "coordinate_system"),
 )
 
@@ -169,18 +179,53 @@ def _is_subsequence(needle: list, haystack: list) -> bool:
     return all(any(item == other for other in iterator) for item in needle)
 
 
+def _conversion_problems(ref: dict, cand: dict) -> list[str]:
+    """``--converted-inputs``: the candidate's inputs derive from the reference's.
+
+    On success, ``inputs.files`` is removed from both manifests and
+    ``inputs.converted_from`` from the candidate.
+    """
+
+    ref_inputs, cand_inputs = ref.get("inputs"), cand.get("inputs")
+    if not (isinstance(ref_inputs, dict) and isinstance(cand_inputs, dict)):
+        return ["manifest.inputs: missing, cannot check converted inputs"]
+    source = cand_inputs.pop("converted_from", None)
+    if not isinstance(source, dict):
+        return ["manifest.inputs.converted_from: absent from the candidate; it "
+                "did not read files written by eiger2 convert"]
+    problems = []
+    expected = [f.get("sha256") for f in ref_inputs.get("files") or []]
+    found = [f.get("sha256") for f in source.get("source_files") or []]
+    if expected != found:
+        problems.append("manifest.inputs.converted_from.source_files: the "
+                        "candidate's inputs were converted from other files\n"
+                        f"    reference inputs.files sha256: {_short(expected)}\n"
+                        f"    candidate converted from:      {_short(found)}")
+    verified = source.get("verified") or {}
+    if not verified or not all(value is True for value in verified.values()):
+        problems.append("manifest.inputs.converted_from.verified: "
+                        f"{_short(verified)}; every converted input must match "
+                        "what eiger2 convert wrote")
+    ref_inputs.pop("files", None)
+    cand_inputs.pop("files", None)
+    return problems
+
+
 def normalise_manifests(
-    reference: dict, candidate: dict
+    reference: dict, candidate: dict, *, converted_inputs: bool = False
 ) -> tuple[dict, dict, list[str]]:
     """Apply the identity allowlist to deep copies of two parsed manifests.
 
     Returns the two normalised manifests and any differences found while
     applying additive rules (an ``outputs`` entry or additive key that the
-    reference has and the candidate lacks).
+    reference has and the candidate lacks) or, with ``converted_inputs``,
+    checking the conversion chain.
     """
 
     ref, cand = copy.deepcopy(reference), copy.deepcopy(candidate)
     problems: list[str] = []
+    if converted_inputs:
+        problems.extend(_conversion_problems(ref, cand))
 
     for manifest in (ref, cand):
         for key in IGNORED_TOP_LEVEL + NEW_TOP_LEVEL_BLOCKS:
@@ -246,7 +291,8 @@ def diff_json(a: Any, b: Any, path: str = "manifest") -> list[str]:
     return []
 
 
-def compare_manifests(reference: Path, candidate: Path) -> list[str]:
+def compare_manifests(reference: Path, candidate: Path, *,
+                      converted_inputs: bool = False) -> list[str]:
     try:
         ref = json.loads(reference.read_text())
         cand = json.loads(candidate.read_text())
@@ -254,7 +300,9 @@ def compare_manifests(reference: Path, candidate: Path) -> list[str]:
         return [f"{MANIFEST_FILE}: not valid JSON ({exc})"]
     if not (isinstance(ref, dict) and isinstance(cand, dict)):
         return [f"{MANIFEST_FILE}: not a JSON object"]
-    ref, cand, problems = normalise_manifests(ref, cand)
+    ref, cand, problems = normalise_manifests(
+        ref, cand, converted_inputs=converted_inputs
+    )
     return problems + diff_json(ref, cand)
 
 
@@ -263,8 +311,13 @@ def compare_manifests(reference: Path, candidate: Path) -> list[str]:
 # --------------------------------------------------------------------------
 
 
-def compare_runs(reference: Path, candidate: Path) -> list[str]:
-    """Every difference between two ``eiger2 call`` output directories."""
+def compare_runs(reference: Path, candidate: Path, *,
+                 converted_inputs: bool = False) -> list[str]:
+    """Every difference between two ``eiger2 call`` output directories.
+
+    ``converted_inputs``: the candidate read ``eiger2 convert`` output made
+    from the reference's input files (see the module docstring).
+    """
 
     differences: list[str] = []
     for directory, label in ((reference, "reference"), (candidate, "candidate")):
@@ -286,7 +339,8 @@ def compare_runs(reference: Path, candidate: Path) -> list[str]:
             if name == NPZ_FILE:
                 differences.extend(compare_npz(a, b))
             elif name == MANIFEST_FILE:
-                differences.extend(compare_manifests(a, b))
+                differences.extend(compare_manifests(
+                    a, b, converted_inputs=converted_inputs))
             else:
                 differences.extend(compare_bytes(a, b, name))
         except (OSError, ValueError) as exc:
@@ -307,9 +361,14 @@ def main(argv: list[str] | None = None) -> int:
                         help="print at most this many differences (default 50)")
     parser.add_argument("--quiet", action="store_true",
                         help="print only the one-line verdict")
+    parser.add_argument("--converted-inputs", action="store_true",
+                        help="the candidate read eiger2 convert output made from "
+                             "the reference's input files: check that chain "
+                             "instead of comparing inputs.files")
     args = parser.parse_args(argv)
 
-    differences = compare_runs(args.reference, args.candidate)
+    differences = compare_runs(args.reference, args.candidate,
+                               converted_inputs=args.converted_inputs)
     if not differences:
         print(f"[compare_runs] IDENTICAL: {args.candidate} == {args.reference}")
         return 0

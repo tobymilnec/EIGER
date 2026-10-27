@@ -110,8 +110,10 @@ __all__ = [
     "RegionFdrConfig",
     "RegionFdrRun",
     "ScanResult",
+    "all_finite",
     "call_coordinated_regions",
     "coordination_fdr",
+    "finite_per_row",
     "permute_rows",
     "profile_for_mode",
     "permute_rows_into",
@@ -135,6 +137,12 @@ AXIS_MODES = ("descriptive", "off", "experimental_inference")
 #: ``start`` verbatim whatever the value, and records it as
 #: ``input.coordinate_system`` for downstream tools.
 COORDINATE_SYSTEMS = ("1-based", "0-based", "unspecified")
+#: Bytes of the boolean temporary when counting finite values block by block
+#: (V3-09): ``np.isfinite`` of a whole genome-wide matrix is ~10 GB at n = 374.
+FINITE_BLOCK_BYTES = 1 << 26
+#: Rows per block for those counts; ``None`` derives it from
+#: ``FINITE_BLOCK_BYTES``. Tests and the differential harness set it small.
+FINITE_BLOCK_ROWS: int | None = None
 
 
 class CandidateThresholdError(ValueError):
@@ -582,6 +590,38 @@ def _mask_fixed_rows(
     return out
 
 
+def _finite_blocks(matrix: np.ndarray):
+    """Row blocks of ``matrix`` whose boolean ``isfinite`` stays small."""
+
+    n_rows = matrix.shape[0]
+    step = FINITE_BLOCK_ROWS or max(1, FINITE_BLOCK_BYTES // max(1, matrix.shape[1]))
+    for start in range(0, n_rows, step):
+        yield start, matrix[start:start + step]
+
+
+def finite_per_row(matrix: np.ndarray) -> np.ndarray:
+    """``np.isfinite(matrix).sum(axis=1)``, computed in row blocks.
+
+    The same integers as the one-shot expression, without its full-size
+    boolean temporary.
+    """
+
+    matrix = np.asarray(matrix)
+    # The dtype numpy gives the one-shot sum (the platform integer).
+    dtype = np.isfinite(matrix[:0]).sum(axis=1).dtype
+    counts = np.empty(matrix.shape[0], dtype=dtype)
+    for start, block in _finite_blocks(matrix):
+        np.isfinite(block).sum(axis=1, out=counts[start:start + block.shape[0]])
+    return counts
+
+
+def all_finite(matrix: np.ndarray) -> bool:
+    """``bool(np.isfinite(matrix).all())``, computed in row blocks."""
+
+    return all(bool(np.isfinite(block).all())
+               for _, block in _finite_blocks(np.asarray(matrix)))
+
+
 def permute_rows_into(
     base: np.ndarray,
     out: np.ndarray,
@@ -610,7 +650,7 @@ def permute_rows_into(
     shortcut = mask_mode == "values_with_mask"
     if not shortcut:
         if all_observed is None:
-            all_observed = bool(np.isfinite(base).all())
+            all_observed = all_finite(base)
         shortcut = all_observed
     for start in range(0, n_rows, chunk_rows):
         stop = min(start + chunk_rows, n_rows)
@@ -826,7 +866,7 @@ def _prepare(betas, locations, config: RegionFdrConfig):
     permutation, chromosome_order = chromosome_sort_permutation(frame)
     frame = frame.iloc[permutation].reset_index(drop=True)
     # Row counts and the range check without a full-size copy of the values.
-    observed_input = np.isfinite(matrix).sum(axis=1)
+    observed_input = finite_per_row(matrix)
     if observed_input.any():
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
@@ -1087,7 +1127,7 @@ def _call_coordinated_regions(
         rng = np.random.default_rng(config.permutation_seed)
         buffer = np.empty_like(base)
         all_observed = (
-            bool(np.isfinite(base).all()) if config.mask_mode == "mask_fixed" else None
+            all_finite(base) if config.mask_mode == "mask_fixed" else None
         )
         b_total = int(config.fdr_replicates)
         t1 = time.perf_counter()

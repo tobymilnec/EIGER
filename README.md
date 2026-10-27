@@ -54,6 +54,17 @@ eiger2 call --matrix example_data/matrix.tsv --out results_matrix
 
 Values are methylation proportions in [0, 1]. Missing values are allowed.
 
+For a large matrix, parse it once with `eiger2 convert` and call the `.npy`.
+The results are identical to calling the text files:
+
+```sh
+eiger2 convert --betas example_data/betas.tsv \
+    --locations example_data/cpgs.tsv --out example_data/betas.npy
+eiger2 call --betas example_data/betas.npy \
+    --samples example_data/betas.samples.tsv \
+    --locations example_data/betas.locations.tsv --out results_npy
+```
+
 ## The three evidence columns
 
 | column | meaning | status |

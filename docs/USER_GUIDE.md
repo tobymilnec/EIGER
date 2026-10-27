@@ -43,6 +43,47 @@ columns, as exported by methrix or bsseq. Columns named `strand` or
 eiger2 call --matrix matrix.tsv --out results
 ```
 
+**Converted `.npy` input.** Parsing a large text matrix takes minutes on every
+run. `eiger2 convert` parses it once, with exactly the reader `eiger2 call`
+uses, and saves the parsed values:
+
+```sh
+eiger2 convert --betas betas.tsv --locations cpgs.tsv --out betas.npy
+eiger2 call --betas betas.npy --samples betas.samples.tsv \
+    --locations betas.locations.tsv --out results
+```
+
+`convert` also accepts `--matrix` and `--locations-no-header`. It writes:
+
+* `betas.npy`: the matrix, as float64;
+* `betas.samples.tsv`: a `sample` column naming the matrix columns in order;
+* `betas.locations.tsv`: the coordinates as `chr`, `start`, `end`;
+* `betas.convert.json`: the source files with their SHA-256, the shape and
+  dtype, and the SHA-256 of every file written.
+
+The `.npy` holds the very values the text run analyses, so the results are
+identical to a run on the text files. The call reads the `.npy` through a
+memory map instead of parsing text. A `.npy` input needs `--samples` (a TSV
+with a `sample` column) and `--locations`; the original coordinate file works
+as well as `betas.locations.tsv`. The manifest records, under
+`inputs.converted_from`, the text files the inputs were converted from, and
+whether each converted file read is still the one `convert` wrote
+(`verified`).
+
+* `--storage-dtype float32` on `convert` writes float32 values, half the
+  size. They match a `--storage-dtype float32` run on the text files, and
+  must be called with `--storage-dtype float32`. A float32 `.npy` analysed
+  as float64 would match no text run, so `eiger2 call` refuses it.
+* `--codes` also writes `betas.codes.npy` (one byte per value) and its
+  lookup table `betas.lut.npy`. Call them with `--betas betas.codes.npy
+  --lut betas.lut.npy`. Codes are written only when they are exact: at most
+  255 distinct values (for example, beta values rounded to 2 decimals), and
+  the table must decode to the `.npy` values bit for bit. Otherwise `convert`
+  stops and writes nothing. Continuous beta values do not qualify. The codes
+  save disk space and reading time; in this version the call decodes them to
+  a full matrix in memory.
+* `convert` will not overwrite existing files unless you pass `--force`.
+
 **Coordinate system.** EIGER uses `start` exactly as given and sets `end` to
 the given end or `start + 1`, so the coordinates of every output region mean
 whatever the input coordinates meant. `--coordinate-system 1-based`,
@@ -153,7 +194,10 @@ One row per candidate region, in genomic order. `NA` marks a missing value.
   * `inputs`: every input file with its SHA-256, the matrix size, the sample
     names in column order (`samples`) and `samples_sha256`, the SHA-256 of
     those names written one per line, each followed by a newline (equal to
-    `sha256sum` of such a list);
+    `sha256sum` of such a list). For inputs written by `eiger2 convert`,
+    `converted_from` names the text files they came from, with their SHA-256,
+    and whether each converted file read still matches what `convert` wrote
+    (`verified`);
   * `input`: the analysed matrix (CpGs kept and dropped, missing fraction,
     chromosome order) and `coordinate_system` (`--coordinate-system`);
   * `mode`: `win` or `adj`;
@@ -259,6 +303,7 @@ experimental.
 | `--random-seed`, `--permutation-seed` | 1, 1 | internal scan seed; row-permutation seed |
 | `--mask-mode` | `values-with-mask` | or `mask-fixed` (above) |
 | `--discovery-only` | off | candidates and scores only; no permutation scans, no q-values |
+| `--samples`, `--lut` | none | with a `.npy` `--betas` only: the sample list; the lookup table of uint8 codes ([Inputs](#inputs)) |
 | `--min-sample-fraction` | keep all | drop CpGs observed in fewer than this fraction of samples |
 | `--coordinate-system` | `unspecified` | `1-based`, `0-based` or `unspecified`: what the input coordinates mean; recorded only, changes no result |
 | `--min-cpgs` | 4 | minimum region length |
@@ -280,6 +325,10 @@ worker processes are planned for 2.3.1. Exit codes
 are 0 for success (including no candidates), 1 for an input or method error
 (explained on stderr) and 2 for a command-line usage error.
 
+`eiger2 convert --betas T --locations L --out X.npy` (or `--matrix M`) saves
+a text input as `.npy` for `eiger2 call` ([Inputs](#inputs)). Its options are
+`--storage-dtype float64|float32`, `--codes` and `--force`.
+
 `eiger2 compare --regions-a A/regions.csv --regions-b B/regions.csv --out DIR`
 writes the base-pair overlap of the selected regions of two runs to
 `comparison_summary.csv`. Add `--all-candidates` to compare every candidate.
@@ -297,7 +346,11 @@ temporary arrays and axis estimation. A separate CLI benchmark at 200,000
 CpGs × 100 samples with descriptive annotations peaked at about 921 MB for
 float64 and 813 MB for float32. `--storage-dtype float32` reduces storage for
 the analysed matrix and permutation buffer, but parsing and axis estimation
-still allocate float64 arrays; lower peak memory is not guaranteed. Measure a
+still allocate float64 arrays; lower peak memory is not guaranteed. A
+converted `.npy` input (`eiger2 convert`) skips the text parse and its
+temporary copies. A float64 `.npy` analysed as float64 is memory-mapped
+rather than copied when its rows are already in sorted order and none are
+filtered out. Measure a
 representative subset before sizing a whole-genome job. Several million CpGs
 and hundreds of samples take hours. Permutation scans run serially. Progress
 and an estimate of the remaining time go to stderr.
