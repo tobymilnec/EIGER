@@ -107,7 +107,17 @@ def test_version_has_one_source():
     assert 'version = { attr = "eiger2.__version__" }' in pyproject
     assert not re.search(r"^version\s*=\s*\"", pyproject, flags=re.M)
     citation = (root / "CITATION.cff").read_text()
-    assert f'version: "{eiger2.__version__}"' in citation
+    cited = re.search(r'^version: "([^"]+)"$', citation, flags=re.M).group(1)
+    if ".dev" in eiger2.__version__:
+        # A development version: the citation still names the last release,
+        # which must be older than the release in development. The release
+        # commit sets both to the new version.
+        def release(text):
+            return tuple(int(part) for part in text.split("."))
+
+        assert release(cited) < release(eiger2.__version__.split(".dev")[0])
+    else:
+        assert cited == eiger2.__version__
     assert "__version__" in (root / "Makefile").read_text()
 
 

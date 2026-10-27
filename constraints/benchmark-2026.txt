@@ -12,7 +12,8 @@
 # so results are reproducible within the same numpy feature release, numba,
 # pandas, BLAS library and BLAS thread setting. tests/test_rng_stream.py checks
 # the permutation stream against a frozen digest. Development tools (pytest,
-# ruff, build) are not pinned: they do not touch results.
+# ruff, build) do not touch results and are pinned separately, in
+# constraints/dev-2026.txt.
 #
 # Python 3.11.16 is required for this lock; pip cannot enforce the interpreter.
 

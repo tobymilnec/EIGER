@@ -1,0 +1,30 @@
+# EIGER development-tool lock file (2026).
+#
+# The versions of the development tools -- pytest, ruff and build -- and their
+# dependencies, as resolved in the v2.3.0 development environment (Python
+# 3.11.16). A pip *constraints* file, used beside the science lock:
+#
+#     pip install -c constraints/benchmark-2026.txt \
+#                 -c constraints/dev-2026.txt -e ".[legacy,dev]"
+#
+# These tools never touch results; pinning them only makes lint and test
+# verdicts reproducible. The method-of-record environment stays in
+# constraints/benchmark-2026.txt, which pins science dependencies only.
+#
+# Not pinned: platform- and version-conditional dependencies absent from the
+# Python 3.11 environment (colorama on Windows; exceptiongroup and tomli on
+# Python < 3.11).
+
+# testing: pytest
+pytest==9.1.1
+pluggy==1.7.0
+iniconfig==2.3.1
+packaging==26.3
+Pygments==2.21.0
+
+# lint: ruff
+ruff==0.17.1
+
+# packaging: build
+build==1.6.1
+pyproject_hooks==1.3.3
