@@ -92,6 +92,7 @@ from .execution import ExecutionConfig
 from .runinfo import MemoryMonitor, execution_block, reproducibility_block
 
 __all__ = [
+    "COORDINATE_SYSTEMS",
     "DEFAULT_FDR_REPLICATES",
     "FDR_FORMULA",
     "FDR_FORMULA_VERSION",
@@ -130,6 +131,10 @@ MASK_MODES = ("values_with_mask", "mask_fixed")
 SCAN_MODES = ("chromosome", "whole")
 STORAGE_DTYPES = ("float64", "float32")
 AXIS_MODES = ("descriptive", "off", "experimental_inference")
+#: What the input coordinates mean (V3-37). Metadata only: EIGER takes
+#: ``start`` verbatim whatever the value, and records it as
+#: ``input.coordinate_system`` for downstream tools.
+COORDINATE_SYSTEMS = ("1-based", "0-based", "unspecified")
 
 
 class CandidateThresholdError(ValueError):
@@ -950,6 +955,7 @@ def call_coordinated_regions(
     config: RegionFdrConfig | None = None,
     progress: Callable[[str], None] | None = None,
     execution: ExecutionConfig | None = None,
+    coordinate_system: str = "unspecified",
 ) -> RegionFdrRun:
     """Run the supported method end to end on one matrix.
 
@@ -970,15 +976,22 @@ def call_coordinated_regions(
     the manifest's ``execution`` block, not in ``resolved_configuration``.
     The manifest's ``execution``, ``memory`` and ``reproducibility`` blocks
     (:mod:`eiger2.runinfo`) describe the run's environment, outside identity.
+
+    ``coordinate_system`` (one of :data:`COORDINATE_SYSTEMS`, default
+    ``"unspecified"``) declares what ``locations`` means. It is metadata only,
+    recorded as ``input.coordinate_system``; no computation reads it.
     """
 
+    if coordinate_system not in COORDINATE_SYSTEMS:
+        raise ValueError(f"coordinate_system must be one of {COORDINATE_SYSTEMS}; "
+                         f"got {coordinate_system!r}")
     execution = execution or ExecutionConfig()
     execution.validate()
     cpu_started = time.process_time()
     with MemoryMonitor() as memory:
         run = _call_coordinated_regions(
             betas, locations, sample_names=sample_names, config=config,
-            progress=progress,
+            progress=progress, coordinate_system=coordinate_system,
         )
     # v2.3.0 blocks, outside identity (compare_runs): how the run executed.
     run.manifest["execution"] = execution_block(
@@ -996,6 +1009,7 @@ def _call_coordinated_regions(
     sample_names: list[str] | None,
     config: RegionFdrConfig | None,
     progress: Callable[[str], None] | None,
+    coordinate_system: str,
 ) -> RegionFdrRun:
     """The body of :func:`call_coordinated_regions` (the v2.2.0 code path)."""
 
@@ -1006,6 +1020,8 @@ def _call_coordinated_regions(
     started = time.perf_counter()
 
     base, frame, source_index, input_summary = _prepare(betas, locations, config)
+    # v2.3.0, additive (V3-37): metadata only, never read by the method.
+    input_summary["coordinate_system"] = coordinate_system
     n_cpg, n_samples = base.shape
     if sample_names is not None and len(sample_names) != n_samples:
         raise ValueError("sample_names must match the matrix columns")

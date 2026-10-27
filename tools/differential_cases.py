@@ -282,6 +282,13 @@ CASES: list[Case] = [
     # -- input
     *_both("gz", "base", inputs="gz", group="input"),
     Case("win_matrix", "base", B, inputs="matrix", group="input"),
+    # metadata only (V3-37): accepted by the candidate alone, identical results
+    Case("win_coordinate_system_1based", "base", B,
+         candidate_args=B + ("--coordinate-system", "1-based"),
+         requires=("--coordinate-system",), group="input"),
+    Case("adj_coordinate_system_0based", "base", B + ADJ,
+         candidate_args=B + ("--mode", "adj", "--coordinate-system", "0-based"),
+         requires=("--mode", "--coordinate-system"), group="input"),
     *_both("float32", "base", ("--storage-dtype", "float32"), group="input"),
 ]
 

@@ -42,6 +42,9 @@ Inputs
 ``--locations``  ``chr``, ``start`` (and optionally ``end``) per CpG, in the
                  same order as ``--betas``; or ``--matrix`` for one table with
                  coordinate columns and sample columns.
+``--coordinate-system``  ``1-based``, ``0-based`` or ``unspecified`` (default):
+                 what the coordinates mean. Recorded in the manifest only;
+                 coordinates are always used as given.
 
 Outputs
 -------
@@ -79,6 +82,7 @@ import pandas as pd
 
 from . import __version__
 from .coordination import (
+    COORDINATE_SYSTEMS,
     DEFAULT_FDR_REPLICATES,
     LEGACY,
     MODES,
@@ -516,6 +520,7 @@ def command_call(args: argparse.Namespace) -> int:
     try:
         run = call_coordinated_regions(
             matrix, locations, sample_names=samples, config=config, progress=say,
+            coordinate_system=getattr(args, "coordinate_system", "unspecified"),
         )
     except (CandidateThresholdError, PermutationScanError, ValueError,
             ImportError) as exc:
@@ -783,6 +788,13 @@ def build_parser() -> argparse.ArgumentParser:
     inputs.add_argument("--locations-no-header", dest="locations_no_header",
                         action="store_true",
                         help="the coordinate file has no header row")
+    inputs.add_argument("--coordinate-system", dest="coordinate_system",
+                        choices=list(COORDINATE_SYSTEMS), default="unspecified",
+                        help="what the input coordinates mean: '1-based', "
+                             "'0-based' or 'unspecified' (default). Metadata "
+                             "only, recorded as input.coordinate_system in "
+                             "run_manifest.json; coordinates are used as given "
+                             "and no result changes")
     inputs.add_argument("--out", required=True, help="output directory")
     inputs.add_argument("--min-sample-fraction", dest="min_sample_fraction",
                         type=float, default=None,
