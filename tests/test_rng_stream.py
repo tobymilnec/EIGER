@@ -21,48 +21,29 @@ Set ``EIGER_REQUIRE_REFERENCE_STREAM=1`` to make a mismatch fail on any numpy.
 
 Checked 2026-10-20: numpy 1.26.4 (the v2.2.0 ``environment.yml``) produces the
 same four digests as numpy 2.4.6.
+
+The digests and :func:`eiger2.runinfo.stream_digests` are defined in the package
+(``eiger2/runinfo.py``), which also checks them at run time.
 """
 
 from __future__ import annotations
 
-import hashlib
 import os
+import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Python"))
+
+# The digests and the draws live in the package, which checks them at run time
+# (manifest ``reproducibility.rng_stream_matches_reference``); this test is the
+# CI gate on the same definition.
+from eiger2.runinfo import GOLDEN_STREAM_DIGESTS as GOLDEN  # noqa: E402
+from eiger2.runinfo import stream_digests  # noqa: E402
+
 LOCKED_NUMPY_FEATURE_RELEASE = "2.4"
-GOLDEN = {
-    "permuted": "e2db28065ae4fbf710af8acde654dbc50d2b926d8555b0fb4957a41eda789038",
-    "random": "43172f662d1f021c8abe62b4be2f002170275d17ee276c515bc325295766a637",
-    "integers": "b370d7b9c9b0b324782218af2eb45de26f148bbb9c9555a7de58992d2cce3c3f",
-    "permutation": "4cc8c481c9946b6cf07024c5f031c1014f2438ff63fe38ab3fed4643ead20794",
-}
-
-
-def _digest(array: np.ndarray) -> str:
-    return hashlib.sha256(np.ascontiguousarray(array).tobytes()).hexdigest()
-
-
-def stream_digests() -> dict[str, str]:
-    """SHA-256 of fixed draws from ``default_rng`` with EIGER's seeds."""
-
-    small = np.arange(7 * 13, dtype=np.float64).reshape(7, 13) / 100.0
-    wide = np.arange(3 * 129, dtype=np.float64).reshape(3, 129) / 1000.0
-    out = {}
-    rng = np.random.default_rng(1)
-    out["permuted"] = _digest(np.concatenate([
-        rng.permuted(small, axis=1).ravel(), rng.permuted(wide, axis=1).ravel(),
-    ]))
-    rng = np.random.default_rng(1)
-    out["random"] = _digest(rng.random((7, 13)))
-    rng = np.random.default_rng(1 + 977)
-    out["integers"] = _digest(np.array(
-        [rng.integers(1000, 5000 + 1) for _ in range(8)], dtype=np.int64
-    ))
-    rng = np.random.default_rng(1 + 30011)
-    out["permutation"] = _digest(rng.permutation(257))
-    return out
 
 
 def _feature_release() -> str:

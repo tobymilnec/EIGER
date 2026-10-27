@@ -89,6 +89,7 @@ from .core import (
     segment,
 )
 from .execution import ExecutionConfig
+from .runinfo import MemoryMonitor, execution_block, reproducibility_block
 
 __all__ = [
     "DEFAULT_FDR_REPLICATES",
@@ -967,10 +968,37 @@ def call_coordinated_regions(
     ``execution`` (:class:`~eiger2.execution.ExecutionConfig`, default serial)
     says how the run executes; it never changes a result and is recorded in
     the manifest's ``execution`` block, not in ``resolved_configuration``.
+    The manifest's ``execution``, ``memory`` and ``reproducibility`` blocks
+    (:mod:`eiger2.runinfo`) describe the run's environment, outside identity.
     """
 
     execution = execution or ExecutionConfig()
     execution.validate()
+    cpu_started = time.process_time()
+    with MemoryMonitor() as memory:
+        run = _call_coordinated_regions(
+            betas, locations, sample_names=sample_names, config=config,
+            progress=progress,
+        )
+    # v2.3.0 blocks, outside identity (compare_runs): how the run executed.
+    run.manifest["execution"] = execution_block(
+        execution, cpu_seconds=time.process_time() - cpu_started
+    )
+    run.manifest["memory"] = memory.report()
+    run.manifest["reproducibility"] = reproducibility_block()
+    return run
+
+
+def _call_coordinated_regions(
+    betas,
+    locations,
+    *,
+    sample_names: list[str] | None,
+    config: RegionFdrConfig | None,
+    progress: Callable[[str], None] | None,
+) -> RegionFdrRun:
+    """The body of :func:`call_coordinated_regions` (the v2.2.0 code path)."""
+
     config = config or RegionFdrConfig()
     config.validate()
     profile = config.profile
@@ -1215,8 +1243,6 @@ def call_coordinated_regions(
             "total_s": time.perf_counter() - started,
         },
         "peak_rss_mb": _peak_rss_mb(),
-        # v2.3.0: how the run executed; outside identity (compare_runs).
-        "execution": execution.to_dict(),
     }
     if sample_names is not None:
         # v2.3.0, additive (V3-21): which samples were called, so that
