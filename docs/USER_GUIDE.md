@@ -43,6 +43,13 @@ columns, as exported by methrix or bsseq. Columns named `strand` or
 eiger2 call --matrix matrix.tsv --out results
 ```
 
+**Coordinate system.** EIGER uses `start` exactly as given and sets `end` to
+the given end or `start + 1`, so the coordinates of every output region mean
+whatever the input coordinates meant. `--coordinate-system 1-based`,
+`0-based` or `unspecified` (the default) declares which. It is metadata only:
+it changes no result and is recorded as `input.coordinate_system` in
+`run_manifest.json`, so that downstream tools need not guess.
+
 Rows may be in any order. EIGER sorts them by chromosome (`chr1`…`chr22`,
 `chrX`, `chrY`, `chrM`, then other contigs alphabetically) and by position.
 The `cpg_index_*` output columns refer to this sorted order.
@@ -143,7 +150,13 @@ One row per candidate region, in genomic order. `NA` marks a missing value.
 * `run_manifest.json` (schema `eiger.region_fdr_run/1`):
   * `software_version`, `source` (git commit and dirty state when run from a
     checkout, `unknown` when installed) and `command`;
-  * `inputs`: every input file with its SHA-256;
+  * `inputs`: every input file with its SHA-256, the matrix size, the sample
+    names in column order (`samples`) and `samples_sha256`, the SHA-256 of
+    those names written one per line, each followed by a newline (equal to
+    `sha256sum` of such a list);
+  * `input`: the analysed matrix (CpGs kept and dropped, missing fraction,
+    chromosome order) and `coordinate_system` (`--coordinate-system`);
+  * `mode`: `win` or `adj`;
   * `resolved_configuration`, `profile`, `settings`: every setting and seed;
   * `status`: `ok`, `no_candidates` or `discovery_only`;
   * `method`: the FDR formula and version (`fdr_plus_cummin/1`);
@@ -154,7 +167,29 @@ One row per candidate region, in genomic order. `NA` marks a missing value.
   * `results`: candidates, selected, the retained fraction and the smallest
     q-value;
   * `axis`: mode, number of axes, status counts, reference points;
-  * `timing` and `peak_rss_mb`.
+  * `timing` and `peak_rss_mb`;
+  * `execution`: how the run executed: `threads`, `workers` and `fast_paths`
+    (always 1, 1 and `off` in this version), `temp_dir`, the process CPU time
+    (`cpu_seconds`), the BLAS library numpy was built with and the BLAS thread
+    count where it can be detected (`blas`; with the thread environment
+    variables that were set), and the versions of Python, numpy, pandas,
+    scipy, numba and scikit-learn;
+  * `memory`: best-effort peak memory and the `method` used to measure it.
+    On macOS, the process's lifetime maximum physical footprint (anonymous
+    and dirty memory; clean file-backed pages excluded). On Linux, `RssAnon`
+    and `RssFile` sampled once a second during the call, `VmHWM`, and the
+    cgroup v2 `memory.peak` when inside one. Everywhere, `max_rss_mb` and the
+    largest child process (`children_max_rss_mb`);
+  * `reproducibility`: `rng_stream_matches_reference` is `true` when this
+    numpy reproduces frozen digests of every random stream EIGER draws, as
+    numpy 2.4.6 does (`constraints/benchmark-2026.txt`). `false` means results
+    from this environment may not be byte-comparable with the reference
+    runs. `fast_paths` lists the self-test status of every fast path; it is
+    empty, because this version has none.
+
+`execution`, `memory`, `reproducibility` and `mode` describe the run, not its
+results: `tools/compare_runs.py`, which defines identical results, ignores
+them.
 
 A run with no candidates is a valid result: it writes a header-only
 `regions.csv` and status `no_candidates`.
@@ -225,6 +260,7 @@ experimental.
 | `--mask-mode` | `values-with-mask` | or `mask-fixed` (above) |
 | `--discovery-only` | off | candidates and scores only; no permutation scans, no q-values |
 | `--min-sample-fraction` | keep all | drop CpGs observed in fewer than this fraction of samples |
+| `--coordinate-system` | `unspecified` | `1-based`, `0-based` or `unspecified`: what the input coordinates mean; recorded only, changes no result |
 | `--min-cpgs` | 4 | minimum region length |
 | `--max-cpg-gap-bp` | 300 | largest gap between adjacent CpGs of a region |
 | `--mode` | `win` | `win` or `adj` ([Modes](#modes)) |
@@ -238,7 +274,9 @@ experimental.
 | `--no-discoveries-table`, `--save-null-scores`, `--quiet` | off | output and progress controls |
 
 An option of one mode used with the other mode is an error (exit 1), and so is
-`--legacy --mode win` (exit 2). Exit codes
+`--legacy --mode win` (exit 2). A missing input file is an error (exit 1) with
+a one-line message. Permutation scans run serially: options for threads and
+worker processes are planned for 2.3.1. Exit codes
 are 0 for success (including no candidates), 1 for an input or method error
 (explained on stderr) and 2 for a command-line usage error.
 
@@ -289,6 +327,16 @@ profiles `LEGACY` and `NEWER` (also available as `MODES["adj"]` and
 `coordination_fdr(observed_scores, null_scores_per_permutation)` computes
 q-values from region scores, and `annotate_axes(betas, regions)` annotates a
 fixed set of regions given as inclusive CpG row ranges.
+
+`call_coordinated_regions` also takes `coordinate_system="1-based"`,
+`"0-based"` or `"unspecified"` (the default), recorded as
+`input.coordinate_system`, and `execution=ExecutionConfig(...)`. An
+`ExecutionConfig` (`threads`, `workers`, `fast_paths`, `temp_dir`) says how a
+run executes and never changes a result; it is recorded in the manifest's
+`execution` block, not in the configuration. In this version `threads` and
+`workers` must be 1 and `fast_paths` must be `"off"`; anything else is
+refused with a pointer to 2.3.1. The API manifest records `inputs.samples`
+and `inputs.samples_sha256` when `sample_names` is given.
 
 ## Modes
 

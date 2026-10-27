@@ -43,7 +43,7 @@ This takes a few seconds and writes to `results/`:
 | `regions.csv` | every candidate region: coordinates, CpG count, `region_score`, `coordination_qvalue`, `coordination_selected` and the axis columns |
 | `discoveries.csv` | the selected regions only |
 | `permutations.csv` | one row per permutation scan |
-| `run_manifest.json` | version, input checksums, resolved settings, seeds and per-scan counts |
+| `run_manifest.json` | version, input checksums and sample names, resolved settings, seeds and per-scan counts; how the run executed (`execution`, `memory`, `reproducibility`) |
 
 Input can be two files (a sample matrix plus coordinates in the same row
 order) or one table with coordinate columns followed by sample columns:
