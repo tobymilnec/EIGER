@@ -352,6 +352,15 @@ def _write_manifest(out: Path, payload: dict) -> None:
     )
 
 
+def _require_file(path: Path, option: str) -> Path:
+    """Exit with a message (exit 1), not a traceback, when an input is missing."""
+
+    if not path.is_file():
+        reason = "is not a file" if path.exists() else "does not exist"
+        raise SystemExit(f"[eiger2] error: {option} {path} {reason}")
+    return path
+
+
 def _resolve_inputs(args: argparse.Namespace):
     """Accept either ``--matrix`` or ``--betas`` + ``--locations``."""
 
@@ -361,7 +370,7 @@ def _resolve_inputs(args: argparse.Namespace):
                 "--matrix supplies both coordinates and samples; do not also "
                 "pass --betas or --locations."
             )
-        path = Path(args.matrix)
+        path = _require_file(Path(args.matrix), "--matrix")
         matrix, locations, samples = load_matrix_file(
             path, no_header=args.locations_no_header
         )
@@ -371,7 +380,8 @@ def _resolve_inputs(args: argparse.Namespace):
             "Supply either --matrix (coordinates and samples in one file) or "
             "both --betas and --locations."
         )
-    betas_path, locations_path = Path(args.betas), Path(args.locations)
+    betas_path = _require_file(Path(args.betas), "--betas")
+    locations_path = _require_file(Path(args.locations), "--locations")
     return (
         *load_inputs(betas_path, locations_path,
                      locations_no_header=args.locations_no_header),

@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -334,3 +336,39 @@ def test_legacy_without_its_dependencies_exits_1_with_an_install_hint(
     assert "pip install numba scikit-learn" in err
     assert "pip install 'eiger" not in err
     assert not (tmp_path / "out" / "regions.csv").exists()
+
+
+@pytest.mark.parametrize("option", ["--matrix", "--betas", "--locations"])
+def test_missing_input_file_is_a_message_not_a_traceback(inputs, tmp_path, option):
+    """A missing input file exits 1 with a one-line reason, like every other
+    input error (found in M0: ``--matrix`` ended in a FileNotFoundError)."""
+
+    root = inputs[0]
+    missing = tmp_path / "no_such_file.tsv"
+    if option == "--matrix":
+        files = ["--matrix", str(missing)]
+    else:
+        files = {"--betas": ["--betas", str(missing),
+                             "--locations", str(root / "cpgs.bed")],
+                 "--locations": ["--betas", str(root / "betas.tsv"),
+                                 "--locations", str(missing)]}[option]
+    out = tmp_path / "out"
+    result = subprocess.run(
+        [sys.executable, "-m", "eiger2.cli", "call", *files, "--out", str(out),
+         "--quiet"],
+        capture_output=True, text=True,
+        env={**os.environ,
+             "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "Python")},
+    )
+    assert result.returncode == 1
+    assert "Traceback" not in result.stderr
+    assert result.stderr.strip() == (
+        f"[eiger2] error: {option} {missing} does not exist"
+    )
+    assert not (out / "regions.csv").exists()
+
+
+def test_input_that_is_a_directory_is_rejected(tmp_path):
+    with pytest.raises(SystemExit, match="--matrix .* is not a file"):
+        cli.main(["call", "--matrix", str(tmp_path), "--out",
+                  str(tmp_path / "out")])
