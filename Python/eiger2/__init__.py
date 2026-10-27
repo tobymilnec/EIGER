@@ -7,8 +7,10 @@ report each candidate region's coordination q-value. Axis effects are
 secondary, descriptive annotations of the same candidates and never change a
 primary call. The two caller profiles are selected by mode: ``"win"``
 (:data:`NEWER`, the default) or ``"adj"`` (:data:`LEGACY`); see
-:data:`MODES` and :func:`profile_for_mode`. See :mod:`eiger2.coordination`
-and :mod:`eiger2.axis`.
+:data:`MODES` and :func:`profile_for_mode`. How a run executes (threads,
+workers, fast paths) is a separate :class:`ExecutionConfig` that never changes
+a result. See :mod:`eiger2.coordination`, :mod:`eiger2.execution` and
+:mod:`eiger2.axis`.
 """
 
 __version__ = "2.2.0"
@@ -27,11 +29,13 @@ from .coordination import (
     coordination_fdr,
     profile_for_mode,
 )
+from .execution import ExecutionConfig
 
 __all__ = [
     "__version__",
     "CallerProfile",
     "CandidateThresholdError",
+    "ExecutionConfig",
     "LEGACY",
     "MODES",
     "NEWER",

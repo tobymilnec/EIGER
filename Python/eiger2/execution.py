@@ -1,0 +1,93 @@
+"""How a run executes, kept apart from what it computes.
+
+:class:`ExecutionConfig` holds the execution knobs of one run: threads,
+worker processes, fast paths and a temporary directory. None of them may
+change a result, so they are deliberately not fields of
+:class:`~eiger2.coordination.RegionFdrConfig`, which describes the science
+and is serialised whole into the manifest's ``resolved_configuration``
+(review finding V3-06). They are recorded in the manifest's ``execution``
+block instead, which lies outside the identity comparison.
+
+In EIGER 2.3.0 every run is serial and runs the v2.2.0 numpy code:
+``threads`` and ``workers`` must be 1 and ``fast_paths`` must be ``"off"``.
+Threads, workers and the numba fast paths are planned for 2.3.1; asking for
+them now is an error rather than a silent no-op.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+
+import numpy as np
+
+__all__ = ["ExecutionConfig", "FAST_PATH_MODES"]
+
+#: Every fast-path mode the interface will accept (V3-04). 2.3.0 runs ``off``.
+FAST_PATH_MODES = ("off", "auto", "require")
+
+#: The release that brings threads, workers and fast paths.
+_LATER = "2.3.1"
+
+
+def _is_int(value) -> bool:
+    return isinstance(value, (int, np.integer)) and not isinstance(
+        value, (bool, np.bool_)
+    )
+
+
+@dataclass(frozen=True)
+class ExecutionConfig:
+    """Execution settings of one run; none of them changes a result.
+
+    ``threads``     threads inside one scan. Must be 1 in 2.3.0.
+    ``workers``     worker processes for the permutation scans. Must be 1.
+    ``fast_paths``  ``"off"`` (the v2.2.0 numpy code). ``"auto"`` and
+                    ``"require"`` belong to the numba fast paths of 2.3.1.
+    ``temp_dir``    directory for temporary files, or ``None``. Recorded
+                    only: no 2.3.0 code path writes temporary files.
+    """
+
+    threads: int = 1
+    workers: int = 1
+    fast_paths: str = "off"
+    temp_dir: str | os.PathLike | None = None
+
+    def validate(self) -> None:
+        for name in ("threads", "workers"):
+            value = getattr(self, name)
+            if not _is_int(value):
+                raise ValueError(f"{name} must be an integer; got {value!r}")
+            if value < 1:
+                raise ValueError(f"{name} must be at least 1; got {value}")
+            if value != 1:
+                raise ValueError(
+                    f"{name}={value} is not available yet: {name} > 1 is "
+                    f"available in {_LATER}. EIGER 2.3.0 runs serially "
+                    f"({name}=1)."
+                )
+        if self.fast_paths not in FAST_PATH_MODES:
+            raise ValueError(
+                f"fast_paths must be one of {FAST_PATH_MODES}; got "
+                f"{self.fast_paths!r}"
+            )
+        if self.fast_paths != "off":
+            raise ValueError(
+                f"fast_paths={self.fast_paths!r} is not available yet: the "
+                f"numba fast paths are available in {_LATER}. EIGER 2.3.0 "
+                "runs the v2.2.0 numpy code (fast_paths='off')."
+            )
+        if self.temp_dir is not None and not isinstance(
+            self.temp_dir, (str, os.PathLike)
+        ):
+            raise ValueError(
+                f"temp_dir must be a path or None; got {self.temp_dir!r}"
+            )
+
+    def to_dict(self) -> dict:
+        return {
+            "threads": int(self.threads),
+            "workers": int(self.workers),
+            "fast_paths": self.fast_paths,
+            "temp_dir": None if self.temp_dir is None else os.fspath(self.temp_dir),
+        }

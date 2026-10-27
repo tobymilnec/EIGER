@@ -88,6 +88,7 @@ from .core import (
     region_area,
     segment,
 )
+from .execution import ExecutionConfig
 
 __all__ = [
     "DEFAULT_FDR_REPLICATES",
@@ -947,6 +948,7 @@ def call_coordinated_regions(
     sample_names: list[str] | None = None,
     config: RegionFdrConfig | None = None,
     progress: Callable[[str], None] | None = None,
+    execution: ExecutionConfig | None = None,
 ) -> RegionFdrRun:
     """Run the supported method end to end on one matrix.
 
@@ -961,8 +963,14 @@ def call_coordinated_regions(
     :class:`CandidateThresholdError` when the newer profile's lag threshold
     cannot be computed, and :class:`PermutationScanError` when any permutation
     scan fails -- a failed scan is never counted as a scan with no regions.
+
+    ``execution`` (:class:`~eiger2.execution.ExecutionConfig`, default serial)
+    says how the run executes; it never changes a result and is recorded in
+    the manifest's ``execution`` block, not in ``resolved_configuration``.
     """
 
+    execution = execution or ExecutionConfig()
+    execution.validate()
     config = config or RegionFdrConfig()
     config.validate()
     profile = config.profile
@@ -1207,6 +1215,8 @@ def call_coordinated_regions(
             "total_s": time.perf_counter() - started,
         },
         "peak_rss_mb": _peak_rss_mb(),
+        # v2.3.0: how the run executed; outside identity (compare_runs).
+        "execution": execution.to_dict(),
     }
     if sample_names is not None:
         # v2.3.0, additive (V3-21): which samples were called, so that
