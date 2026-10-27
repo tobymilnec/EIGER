@@ -58,6 +58,7 @@ reference's: observed scan seed ``random_seed`` (default 1) and outer replicate
 
 from __future__ import annotations
 
+import hashlib
 import math
 import resource
 import sys
@@ -111,6 +112,7 @@ __all__ = [
     "permute_rows",
     "profile_for_mode",
     "permute_rows_into",
+    "samples_sha256",
     "scan",
     "scan_by_chromosome",
 ]
@@ -777,6 +779,17 @@ def _peak_rss_mb() -> float:
     return float(value / 2**20 if sys.platform == "darwin" else value / 1024)
 
 
+def samples_sha256(sample_names) -> str:
+    """SHA-256 of the sample names in column order (``inputs.samples_sha256``).
+
+    The digest of the UTF-8 text with every name followed by a newline, so it
+    equals ``sha256sum`` of a one-name-per-line file without a header.
+    """
+
+    text = "".join(f"{name}\n" for name in sample_names)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def _plain(value):
     """Convert numpy scalars/arrays inside diagnostics to JSON-ready values."""
 
@@ -1195,6 +1208,12 @@ def call_coordinated_regions(
         },
         "peak_rss_mb": _peak_rss_mb(),
     }
+    if sample_names is not None:
+        # v2.3.0, additive (V3-21): which samples were called, so that
+        # downstream tools can tell held-out samples from calling samples.
+        names = [str(name) for name in sample_names]
+        manifest["inputs"] = {"samples": names,
+                              "samples_sha256": samples_sha256(names)}
     if fdr is not None:
         manifest["fdr_curve"] = {
             "n_distinct_scores": int(fdr.thresholds.size),

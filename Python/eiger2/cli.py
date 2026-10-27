@@ -551,13 +551,15 @@ def command_call(args: argparse.Namespace) -> int:
             "files": [{"path": str(p), "sha256": _sha256(p)} for p in input_paths],
             "n_rows": int(n_rows),
             "n_samples": int(n_samples),
+            # v2.3.0: inputs.samples and inputs.samples_sha256 (V3-21).
+            **run.manifest.get("inputs", {}),
         },
         "resolved_configuration": config.to_dict(),
         "environment": _environment(),
         "outputs": written,
         "runtime_seconds": elapsed,
         **{k: v for k, v in run.manifest.items()
-           if k not in ("run_schema", "software_version")},
+           if k not in ("run_schema", "software_version", "inputs")},
     }
     _write_manifest(out, manifest)
 
