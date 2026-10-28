@@ -111,16 +111,19 @@ def candidate_help(python: str, pythonpath: str | None, cwd: Path) -> str:
 
 def run_eiger(python: str, args: list[str], out: Path, *, chunk_rows: int | None,
               blas_threads: str, pythonpath: str | None, cwd: Path,
-              finite_block_rows: int | None = None) -> dict:
+              blocks: dict[str, int] | None = None) -> dict:
+    """Run ``eiger2 call``; ``blocks`` maps driver options (``finite-block-rows``,
+    ``scan-block-rows``, ...) to the internal block sizes they force."""
+
     out.parent.mkdir(parents=True, exist_ok=True)
-    if chunk_rows is None and finite_block_rows is None:
+    forced = []
+    if chunk_rows is not None:
+        forced += ["--chunk-rows", str(chunk_rows)]
+    for option, value in (blocks or {}).items():
+        forced += [f"--{option}", str(value)]
+    if not forced:
         command = [python, "-m", "eiger2.cli", "call", *args, "--out", str(out)]
     else:
-        forced = []
-        if chunk_rows is not None:
-            forced += ["--chunk-rows", str(chunk_rows)]
-        if finite_block_rows is not None:
-            forced += ["--finite-block-rows", str(finite_block_rows)]
         command = [python, str(HERE / "differential_driver.py"), *forced,
                    "--", "call", *args, "--out", str(out)]
     started = time.perf_counter()
@@ -175,7 +178,7 @@ def run_case(case, blas: str, options, data_dir: Path, runs_dir: Path,
     inputs = cases_module.input_args(case, data_dir)
     cand_inputs = cases_module.candidate_input_args(case, data_dir)
     common = {"chunk_rows": case.chunk_rows, "blas_threads": blas,
-              "cwd": runs_dir, "finite_block_rows": case.finite_block_rows}
+              "cwd": runs_dir, "blocks": case.forced_blocks()}
     ref = run_eiger(options.reference_python, inputs + list(case.args),
                     base / "reference", pythonpath=None, **common)
     cand = run_eiger(options.candidate_python, cand_inputs + list(case.cand_args()),

@@ -223,7 +223,12 @@ One row per candidate region, in genomic order. `NA` marks a missing value.
     and dirty memory; clean file-backed pages excluded). On Linux, `RssAnon`
     and `RssFile` sampled once a second during the call, `VmHWM`, and the
     cgroup v2 `memory.peak` when inside one. Everywhere, `max_rss_mb` and the
-    largest child process (`children_max_rss_mb`);
+    largest child process (`children_max_rss_mb`). `paths` says how the run
+    saved memory: `permutation` (`lazy_per_chromosome`, or `genome_buffer`
+    for `--scan-mode whole`), `scan` (`win_centred_in_place` or
+    `adj_streamed`) and `axis_loadings` (`blocked` after a passed self-test,
+    `whole` for a matrix small enough for one call, `whole_after_self_test`
+    when the self-test found the BLAS unsuitable);
   * `reproducibility`: `rng_stream_matches_reference` is `true` when this
     numpy reproduces frozen digests of every random stream EIGER draws, as
     numpy 2.4.6 does (`constraints/benchmark-2026.txt`). `false` means results
@@ -341,17 +346,29 @@ about 5 seconds. In an API benchmark, 400,000 CpGs × 100 samples took about
 about 1.4 GB with axis annotations off and 1.6 GB with descriptive annotations.
 These measurements are workload- and machine-specific.
 
-Peak memory can be several times the input matrix size, including parsing,
-temporary arrays and axis estimation. A separate CLI benchmark at 200,000
-CpGs × 100 samples with descriptive annotations peaked at about 921 MB for
-float64 and 813 MB for float32. `--storage-dtype float32` reduces storage for
-the analysed matrix and permutation buffer, but parsing and axis estimation
-still allocate float64 arrays; lower peak memory is not guaranteed. A
-converted `.npy` input (`eiger2 convert`) skips the text parse and its
-temporary copies. A float64 `.npy` analysed as float64 is memory-mapped
-rather than copied when its rows are already in sorted order and none are
-filtered out. Measure a
-representative subset before sizing a whole-genome job. Several million CpGs
+Peak memory no longer grows with a second copy of the matrix. Since 2.3.0:
+
+* each permuted matrix is produced one chromosome at a time as the scan
+  reads it, instead of into a full-size buffer;
+* the axis annotations compute their loadings in blocks of 65,536 rows or
+  more, instead of from a centred copy of the whole matrix;
+* mode win centres each chromosome in place, and mode adj streams each
+  chromosome in row chunks.
+
+The arithmetic is unchanged, so the results are identical to v2.2.0's (the
+permutation draws the same random numbers in the same order). The blocked
+axis loadings depend on the BLAS library giving the same bits for a block
+as for one call on the whole matrix, so each run first checks this on its
+own data; if the check fails, it falls back to one call (and v2.2.0's
+memory) and says so on stderr and in `memory.paths`.
+
+What remains is the analysed matrix itself, the largest chromosome (about
+three times over during its scan), an `n_cpg × K` loading matrix for the
+axes, and parsing. A converted `.npy` input (`eiger2 convert`) skips the text
+parse and its temporary copies; a float64 `.npy` analysed as float64 is
+memory-mapped rather than copied when its rows are already in sorted order
+and none are filtered out. `--storage-dtype float32` halves the analysed
+matrix. Measure a representative subset before sizing a whole-genome job. Several million CpGs
 and hundreds of samples take hours. Permutation scans run serially. Progress
 and an estimate of the remaining time go to stderr.
 
@@ -384,11 +401,14 @@ fixed set of regions given as inclusive CpG row ranges.
 `call_coordinated_regions` also takes `coordinate_system="1-based"`,
 `"0-based"` or `"unspecified"` (the default), recorded as
 `input.coordinate_system`, and `execution=ExecutionConfig(...)`. An
-`ExecutionConfig` (`threads`, `workers`, `fast_paths`, `temp_dir`) says how a
-run executes and never changes a result; it is recorded in the manifest's
-`execution` block, not in the configuration. In this version `threads` and
-`workers` must be 1 and `fast_paths` must be `"off"`; anything else is
-refused with a pointer to 2.3.1. The API manifest records `inputs.samples`
+`ExecutionConfig` (`threads`, `workers`, `fast_paths`, `temp_dir`,
+`low_memory`) says how a run executes and never changes a result; it is
+recorded in the manifest's `execution` block, not in the configuration. In
+this version `threads` and `workers` must be 1 and `fast_paths` must be
+`"off"`; anything else is refused with a pointer to 2.3.1.
+`low_memory=False` turns off the memory savings described under
+[Runtime and memory](#runtime-and-memory) and uses v2.2.0's whole-matrix
+buffers; the results are identical either way. The API manifest records `inputs.samples`
 and `inputs.samples_sha256` when `sample_names` is given.
 
 ## Modes

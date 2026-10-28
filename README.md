@@ -112,9 +112,12 @@ takes about 5 seconds. For scale, 400,000 CpGs × 100 samples took about
 3.5 seconds per permutation scan in an API benchmark. Peak memory was about
 1.4 GB with axis annotations off and 1.6 GB with descriptive annotations
 (float64, chromosome mode). A whole-genome cohort of several million CpGs and
-hundreds of samples takes hours. Peak memory can be several times the matrix
-size. `--storage-dtype float32` reduces matrix storage, but does not guarantee
-lower peak memory. Progress, with an estimated time remaining, is printed to
+hundreds of samples takes hours. Since 2.3.0 a run no longer holds a second
+copy of the matrix: permutations are made one chromosome at a time and the
+axis annotations work in row blocks, with results identical to v2.2.0. On a
+synthetic chr1-sized input (2.3 million CpGs × 100 samples, `.npy`), peak
+physical memory fell from 7.2 to 2.1 GB (mode adj) and from 5.4 to 2.2 GB
+(mode win). `--storage-dtype float32` halves the analysed matrix. Progress, with an estimated time remaining, is printed to
 stderr.
 
 ## Documentation

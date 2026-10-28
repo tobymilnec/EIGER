@@ -66,7 +66,14 @@ class Dataset:
     #: decimals of the written betas (2 gives <= 101 distinct values, so
     #: ``eiger2 convert --codes`` applies)
     decimals: int = 4
+    #: genome-wide sample axes, (fraction of CpGs, strength) each: the CpGs
+    #: shift by strength x a per-sample score. A small fraction gives an axis
+    #: the axis annotations keep; a large one, a diffuse nuisance component.
+    axes: tuple[tuple[float, float], ...] = ()
 
+
+#: Three pseudo-chromosomes; chr3 (7 rows) is shorter than 2 * pad = 8.
+GEOM3 = (("chr1", 3_200), ("chr2", 3_100), ("chr3", 7))
 
 DATASETS: dict[str, Dataset] = {
     "base": Dataset(seed=2301, variants=("gz", "matrix")),
@@ -89,6 +96,15 @@ DATASETS: dict[str, Dataset] = {
                               shuffle_rows=True),
     # 2-decimal betas: exact uint8 codes.
     "base2dp": Dataset(seed=2370, decimals=2),
+    # Sample axes, so the axis step computes loadings (low-memory P2): one
+    # kept axis (K = 1); a kept axis plus a diffuse nuisance (K = 2); and one
+    # kept axis on 12 samples (small-p gemv).
+    "axis1": Dataset(seed=2380, n_samples=40, missing_fraction=0.02,
+                     chromosomes=GEOM3, axes=((0.05, 0.15),)),
+    "axis2": Dataset(seed=2381, n_samples=40, missing_fraction=0.02,
+                     chromosomes=GEOM3, axes=((0.05, 0.15), (0.5, 0.12))),
+    "axis1_n12": Dataset(seed=2382, n_samples=12, missing_fraction=0.02,
+                         chromosomes=GEOM3, axes=((0.05, 0.2),)),
     # Weak independent noise with no planted blocks: no candidate regions in
     # either mode.
     "noise": Dataset(seed=2360, n_blocks=0, noise_sd=0.01,
@@ -125,6 +141,10 @@ def simulate(spec: Dataset) -> tuple[pd.DataFrame, pd.DataFrame]:
         )
         latent = rng.normal(0.0, 1.0, size=spec.n_samples)
         betas[lo:lo + length] += spec.block_strength * latent[None, :]
+    for fraction, strength in spec.axes:
+        score = rng.normal(0.0, 1.0, size=spec.n_samples)
+        rows = rng.random(n_cpg) < fraction
+        betas[rows] += strength * score[None, :]
     betas = np.clip(betas, 0.0, 1.0)
     if spec.missing_fraction:
         betas[rng.random(betas.shape) < spec.missing_fraction] = np.nan
@@ -194,7 +214,10 @@ class Case:
     ``chunk_rows`` forces ``RegionFdrConfig.permutation_chunk_rows`` on both
     sides (there is no CLI option for it). ``finite_block_rows`` forces the
     block size of the per-row finite counts (``FINITE_BLOCK_ROWS``; a no-op
-    on v2.2.0, which counts in one go). ``expect_status`` is checked
+    on v2.2.0, which counts in one go). ``scan_block_rows``,
+    ``axis_block_rows`` and ``centre_block_rows`` force the low-memory block
+    sizes of the streamed adj scan, the blocked axis loadings and in-place
+    centring (no-ops on v2.2.0). ``expect_status`` is checked
     against the reference manifest so a case cannot silently stop exercising
     what it is named after.
 
@@ -216,6 +239,9 @@ class Case:
     chunk_rows: int | None = None
     expect_status: str | None = None
     finite_block_rows: int | None = None
+    scan_block_rows: int | None = None
+    axis_block_rows: int | None = None
+    centre_block_rows: int | None = None
     convert: tuple[str, ...] | None = None
     npy_locations: str = "converted"
     group: str = ""
@@ -224,9 +250,20 @@ class Case:
     def cand_args(self) -> tuple[str, ...]:
         return self.args if self.candidate_args is None else self.candidate_args
 
+    def forced_blocks(self) -> dict[str, int]:
+        """Driver options for the internal block sizes this case forces."""
+
+        sizes = {"finite-block-rows": self.finite_block_rows,
+                 "scan-block-rows": self.scan_block_rows,
+                 "axis-block-rows": self.axis_block_rows,
+                 "centre-block-rows": self.centre_block_rows}
+        return {k: v for k, v in sizes.items() if v is not None}
+
 
 B = ("--fdr-replicates", "3")
 NPY = ("--samples",)
+#: Low-memory block sizes forced small (memory cases).
+SMALL = {"scan_block_rows": 50, "axis_block_rows": 1_000, "centre_block_rows": 37}
 ADJ = ("--legacy",)
 NULLS = ("--save-null-scores",)
 
@@ -336,6 +373,44 @@ CASES: list[Case] = [
            chunk_rows=1_000, requires=NPY, group="input"),
     *_both("npy_mask_fixed_full", "full", ("--mask-mode", "mask-fixed"),
            convert=(), requires=NPY, group="input"),
+    # -- memory (P1 lazy permutation, P2 blocked axis loadings, P6 in-place
+    #    centring and the streamed adj scan) with every block size forced
+    #    small: adj chunks of 50 rows, centring blocks of 37 rows, and axis
+    #    blocks of 1,000 rows (7 blocks, the last overlapping, after a
+    #    self-test on 4,000 rows; with one direction Accelerate's gemv
+    #    switches kernel in between, so the self-test fails and the run
+    #    falls back to one call -- both paths are compared with v2.2.0)
+    *_both("lowmem_geom3", "geom3", chunk_rows=1_000, **SMALL, group="memory"),
+    *_both("lowmem_axis1", "axis1", chunk_rows=1_000, **SMALL, group="memory"),
+    *_both("lowmem_axis2", "axis2", **SMALL, group="memory"),
+    *_both("lowmem_axis1_n12", "axis1_n12", **SMALL, group="memory"),
+    *_both("lowmem_axis2_experimental", "axis2",
+           ("--axis-annotations", "experimental-inference"), **SMALL,
+           group="memory"),
+    *_both("axis1", "axis1", group="axis"),
+    *_both("axis2", "axis2", group="axis"),
+    *_both("lowmem_geom3_unsorted", "geom3_unsorted", chunk_rows=1_000,
+           **SMALL, group="memory"),
+    *_both("lowmem_mask_fixed_missing", "geom3", ("--mask-mode", "mask-fixed"),
+           chunk_rows=1_000, **SMALL, group="memory"),
+    *_both("lowmem_mask_fixed_full_chunk7", "full", ("--mask-mode", "mask-fixed"),
+           chunk_rows=7, **SMALL, group="memory"),
+    *_both("lowmem_values_chunk1", "base", chunk_rows=1, **SMALL,
+           group="memory"),
+    *_both("lowmem_float32", "geom3", ("--storage-dtype", "float32"),
+           chunk_rows=1_000, **SMALL, group="memory"),
+    *_both("lowmem_special_rows", "special", **SMALL, group="memory"),
+    *_both("lowmem_n5", "n5", **SMALL, group="memory"),
+    *_both("lowmem_n129", "n129", **SMALL, group="memory"),
+    *_both("lowmem_axis_experimental", "geom3",
+           ("--axis-annotations", "experimental-inference"), chunk_rows=1_000,
+           **SMALL, group="memory"),
+    Case("adj_lowmem_no_impute_full", "full", B + ADJ + ("--no-impute",),
+         **SMALL, group="memory", expect_status="ok"),
+    Case("win_lowmem_window1", "geom3", B + ("--window", "1"), chunk_rows=1_000,
+         **SMALL, group="memory"),
+    Case("win_lowmem_npy", "geom3", B, convert=(), requires=NPY, chunk_rows=1_000,
+         **SMALL, group="memory"),
     # per-row finite counts in blocks of 7 rows (V3-09)
     *_both("finite_blocks7_geom3", "geom3", finite_block_rows=7,
            chunk_rows=1_000, group="input"),

@@ -38,14 +38,16 @@ cases = _load("differential_cases")
 def test_case_list_covers_the_lean_identity_list():
     groups = {c.group for c in cases.CASES}
     assert groups == {"modes", "statistics", "data", "geometry", "fdr", "axis",
-                      "input"}
+                      "input", "memory"}
     names = {c.name for c in cases.CASES}
     for required in ("win_default", "adj_legacy", "adj_mode_adj", "win_mode_win",
                      "adj_no_impute", "win_window1", "win_covariance",
                      "win_B1", "adj_B1", "win_no_candidates", "adj_discovery_only",
                      "win_mask_fixed_missing", "adj_mask_fixed_full",
                      "win_axis_off", "win_gz", "win_float32",
-                     "adj_geom3_unsorted_chunk1000"):
+                     "adj_geom3_unsorted_chunk1000", "win_npy", "adj_npy_codes",
+                     "win_lowmem_geom3", "adj_lowmem_mask_fixed_missing",
+                     "win_lowmem_axis2", "adj_lowmem_axis1"):
         assert required in names
     sample_counts = {cases.DATASETS[c.dataset].n_samples for c in cases.CASES}
     assert {5, 8, 9, 128, 129} <= sample_counts

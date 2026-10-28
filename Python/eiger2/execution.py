@@ -10,6 +10,10 @@ block instead, which lies outside the identity comparison.
 
 In EIGER 2.3.0 every run is serial and runs the v2.2.0 numpy code:
 ``threads`` and ``workers`` must be 1 and ``fast_paths`` must be ``"off"``.
+``low_memory`` (default on) runs the same arithmetic in less memory: the
+permutation is produced chromosome by chromosome instead of into a second
+copy of the matrix, and the axis step and the scans work in row blocks
+(P1, P2, P6). ``low_memory=False`` restores v2.2.0's memory use.
 Threads, workers and the numba fast paths are planned for 2.3.1; asking for
 them now is an error rather than a silent no-op.
 """
@@ -46,12 +50,17 @@ class ExecutionConfig:
                     ``"require"`` belong to the numba fast paths of 2.3.1.
     ``temp_dir``    directory for temporary files, or ``None``. Recorded
                     only: no 2.3.0 code path writes temporary files.
+    ``low_memory``  ``True`` (default): lazy per-chromosome permutation,
+                    blocked axis loadings, in-place centring and a streamed
+                    adj scan. ``False``: v2.2.0's whole-matrix buffers. The
+                    results are identical either way.
     """
 
     threads: int = 1
     workers: int = 1
     fast_paths: str = "off"
     temp_dir: str | os.PathLike | None = None
+    low_memory: bool = True
 
     def validate(self) -> None:
         for name in ("threads", "workers"):
@@ -77,6 +86,9 @@ class ExecutionConfig:
                 f"numba fast paths are available in {_LATER}. EIGER 2.3.0 "
                 "runs the v2.2.0 numpy code (fast_paths='off')."
             )
+        if not isinstance(self.low_memory, (bool, np.bool_)):
+            raise ValueError(f"low_memory must be True or False; got "
+                             f"{self.low_memory!r}")
         if self.temp_dir is not None and not isinstance(
             self.temp_dir, (str, os.PathLike)
         ):
@@ -90,4 +102,5 @@ class ExecutionConfig:
             "workers": int(self.workers),
             "fast_paths": self.fast_paths,
             "temp_dir": None if self.temp_dir is None else os.fspath(self.temp_dir),
+            "low_memory": bool(self.low_memory),
         }

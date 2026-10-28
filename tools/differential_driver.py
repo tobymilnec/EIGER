@@ -2,6 +2,7 @@
 """Run ``eiger2`` with internal settings that have no command-line option.
 
     python tools/differential_driver.py [--chunk-rows N] [--finite-block-rows N] \\
+        [--scan-block-rows N] [--axis-block-rows N] [--centre-block-rows N] \\
         -- call ...
 
 Used by ``tools/differential.py`` only, and run by BOTH the reference and the
@@ -16,7 +17,12 @@ is compared like any other setting.
 
 ``--finite-block-rows`` sets ``eiger2.coordination.FINITE_BLOCK_ROWS``, the
 block size of the per-row finite counts (v2.3.0). v2.2.0 has no such
-setting and counts in one go; the attribute set on it is never read.
+setting and counts in one go; the attribute set on it is never read. The
+same holds for the low-memory block sizes of v2.3.0: ``--scan-block-rows``
+(``coordination.SCAN_BLOCK_ROWS``, the streamed adj scan),
+``--axis-block-rows`` (``core.LOADING_BLOCK_ROWS``, the blocked axis
+loadings, with the byte floor ``LOADING_MIN_BLOCK_BYTES`` lifted) and
+``--centre-block-rows`` (``core.CENTRE_BLOCK_ROWS``, in-place centring).
 
 This file lives in ``tools/``, which contains no ``eiger2`` package: the
 ``eiger2`` imported is always the interpreter's own install.
@@ -33,18 +39,31 @@ def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if "--" not in argv:
         raise SystemExit("usage: differential_driver.py [--chunk-rows N] "
-                         "[--finite-block-rows N] -- call ...")
+                         "[--finite-block-rows N] [--scan-block-rows N] "
+                         "[--axis-block-rows N] [--centre-block-rows N] "
+                         "-- call ...")
     split = argv.index("--")
     parser = argparse.ArgumentParser(prog="differential_driver.py")
     parser.add_argument("--chunk-rows", type=int, default=None)
     parser.add_argument("--finite-block-rows", type=int, default=None)
+    parser.add_argument("--scan-block-rows", type=int, default=None)
+    parser.add_argument("--axis-block-rows", type=int, default=None)
+    parser.add_argument("--centre-block-rows", type=int, default=None)
     options = parser.parse_args(argv[:split])
     eiger_argv = argv[split + 1:]
 
-    from eiger2 import cli, coordination
+    from eiger2 import cli, coordination, core
 
-    if options.finite_block_rows is not None:
-        coordination.FINITE_BLOCK_ROWS = options.finite_block_rows
+    for module, name, value in (
+        (coordination, "FINITE_BLOCK_ROWS", options.finite_block_rows),
+        (coordination, "SCAN_BLOCK_ROWS", options.scan_block_rows),
+        (core, "LOADING_BLOCK_ROWS", options.axis_block_rows),
+        (core, "CENTRE_BLOCK_ROWS", options.centre_block_rows),
+    ):
+        if value is not None:
+            setattr(module, name, value)
+    if options.axis_block_rows is not None:
+        core.LOADING_MIN_BLOCK_BYTES = 0      # the forced row count is M
     if options.chunk_rows is not None:
         original = cli._config_from_args
 

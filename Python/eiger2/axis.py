@@ -51,7 +51,7 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
-from .core import Eiger2Config, centre_cpgs, latent_axes
+from .core import CentredRows, Eiger2Config, centre_cpgs, latent_axes
 
 __all__ = [
     "AXIS_COLUMNS",
@@ -428,6 +428,8 @@ def annotate_axes(
     random_seed: int = 1,
     target_fdr: float = 0.05,
     axis_config: Eiger2Config | None = None,
+    low_memory: bool = False,
+    report: dict | None = None,
 ) -> tuple[dict, dict]:
     """Axis columns for every candidate of one run, plus their manifest block.
 
@@ -441,7 +443,11 @@ def annotate_axes(
     the permutation generator.
 
     Memory: axis estimation holds one float64 centred copy of the matrix
-    (zero-filled in place for the loading-concentration verdict).
+    (zero-filled in place for the loading-concentration verdict). With
+    ``low_memory=True`` it holds the thinned rows and an ``n_cpg x K`` loading
+    matrix instead (:class:`~eiger2.core.CentredRows`, P2); the results are
+    the same bit for bit. ``report``, when given, receives how the loadings
+    were computed (``CentredRows.report``).
     """
 
     from .coordination import _plain
@@ -460,14 +466,20 @@ def annotate_axes(
     # Centring is row-local, so it is done in row chunks into one float64
     # array: a float32 matrix is never converted whole, and latent_axes may
     # zero-fill this private copy in place.
-    residuals = np.empty(matrix.shape, dtype=float)
-    for start in range(0, matrix.shape[0], 100_000):
-        stop = min(start + 100_000, matrix.shape[0])
-        residuals[start:stop] = centre_cpgs(matrix[start:stop])
+    if low_memory:
+        residuals = CentredRows(matrix)
+    else:
+        residuals = np.empty(matrix.shape, dtype=float)
+        for start in range(0, matrix.shape[0], 100_000):
+            stop = min(start + 100_000, matrix.shape[0])
+            residuals[start:stop] = centre_cpgs(matrix[start:stop])
     fitted = latent_axes(
         residuals, config, row_mask=~candidate_rows, allow_relaxation=False,
         overwrite_residuals=True,
     )
+    if report is not None:
+        report.update(residuals.report if low_memory
+                      else {"method": "whole_copy"})
     del residuals
     kept = fitted.kept()
     axes = orient_axes(kept) if kept.size else np.empty((0, matrix.shape[1]))

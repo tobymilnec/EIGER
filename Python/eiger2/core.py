@@ -26,10 +26,12 @@ import pandas as pd
 
 __all__ = [
     "CANONICAL_CHROMOSOMES",
+    "CentredRows",
     "Eiger2Config",
     "LatentAxes",
     "canonical_chromosome_order",
     "centre_cpgs",
+    "centre_cpgs_in_place",
     "chromosome_lag_feasibility",
     "chromosome_sort_permutation",
     "edge_statistic",
@@ -49,6 +51,25 @@ __all__ = [
 #: Components whose loading concentration lies within this distance of the
 #: boundary are listed in the latent-axis diagnostics (a note, not a gate).
 DEFLATION_NEAR_CUTOFF_MARGIN = 0.02
+
+#: Bytes of each row block when centring in place (temporaries stay this size).
+CENTRE_BLOCK_BYTES = 1 << 26
+#: Rows per centring block; ``None`` derives it from ``CENTRE_BLOCK_BYTES``.
+#: Tests and the differential harness set it small.
+CENTRE_BLOCK_ROWS: int | None = None
+#: Rows per gemm call when :class:`CentredRows` computes loadings in blocks
+#: (P2, V3-04): M is the larger of this and ``LOADING_MIN_BLOCK_BYTES`` worth
+#: of rows, the same M for every block; the last block is the last M rows and
+#: overlaps the one before it. BLAS libraries switch kernels with the size of
+#: a call -- Accelerate's matrix-vector product (one direction) gives other
+#: bits below roughly 10^5 elements -- so blocks are kept large.
+LOADING_BLOCK_ROWS = 65_536
+LOADING_MIN_BLOCK_BYTES = 1 << 25
+#: The blocked loadings are used only after a self-test: every block offset of
+#: the run, including the overlapping last block's, computed on the first
+#: ``LOADING_SELFTEST_BLOCKS * M`` rows must equal those rows of one call on
+#: all of them. Matrices with at most that many rows are never blocked.
+LOADING_SELFTEST_BLOCKS = 4
 
 
 @dataclass(frozen=True)
@@ -186,6 +207,31 @@ def centre_cpgs(betas: np.ndarray) -> np.ndarray:
     return values - means[:, None]
 
 
+def _row_block(n_cols: int, budget: int) -> int:
+    return max(1, budget // max(1, 8 * n_cols))
+
+
+def centre_cpgs_in_place(values: np.ndarray, block_rows: int | None = None) -> None:
+    """:func:`centre_cpgs` written into ``values`` (float64) itself.
+
+    Bit for bit the same numbers: the per-CpG mean and the subtraction are
+    row-local, so they are computed in row blocks whose temporaries stay near
+    ``CENTRE_BLOCK_BYTES`` instead of several copies of the whole matrix.
+    """
+
+    if values.dtype != np.float64 or values.ndim != 2:
+        raise ValueError("values must be a two-dimensional float64 array")
+    step = block_rows or CENTRE_BLOCK_ROWS or _row_block(values.shape[1],
+                                                         CENTRE_BLOCK_BYTES)
+    for start in range(0, values.shape[0], step):
+        block = values[start:start + step]
+        with np.errstate(invalid="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            means = np.nanmean(np.where(np.isfinite(block), block, np.nan), axis=1)
+        means = np.where(np.isfinite(means), means, 0.0)
+        block -= means[:, None]
+
+
 # --------------------------------------------------------------------------
 # step 2 — latent structure
 # --------------------------------------------------------------------------
@@ -215,16 +261,124 @@ def _loading_concentration(
     routine on the same matrix, so candidates and null are comparable.
     """
 
-    loadings = filled @ directions.T
+    return _concentration_from_loadings(filled @ directions.T, quantile)
+
+
+def _concentration_from_loadings(loadings: np.ndarray, quantile: float) -> np.ndarray:
     top_n = max(1, int(round(quantile * loadings.shape[0])))
-    concentration = np.empty(directions.shape[0], dtype=float)
-    for component in range(directions.shape[0]):
+    directions_count = loadings.shape[1]
+    concentration = np.empty(directions_count, dtype=float)
+    for component in range(directions_count):
         energy = loadings[:, component] ** 2
         total = energy.sum()
         concentration[component] = (
             float(np.sort(energy)[-top_n:].sum() / total) if total > 0 else 1.0
         )
     return concentration
+
+
+class CentredRows:
+    """The centred, mean-filled residual matrix without holding it (P2).
+
+    v2.2.0's axis step centred the whole matrix into one float64 copy, read
+    its thinned rows, filled its gaps with zeros and multiplied it by the
+    candidate directions. Centring is row-local, so this class produces the
+    same thinned rows on demand and the same ``filled @ directions.T``
+    loadings in row blocks of ``LOADING_BLOCK_ROWS``: memory ``n_rows x K``
+    instead of ``n_rows x n_samples``.
+
+    gemm results can depend on the call's shape, so blocks are used only when
+    a self-test on this run's data and directions finds every block offset
+    identical to one call on ``LOADING_SELFTEST_BLOCKS`` blocks' rows.
+    Otherwise -- and for any matrix of at most that many rows -- the loadings
+    come from one call on the whole filled matrix, as in v2.2.0. ``report``
+    says which happened.
+    """
+
+    def __init__(self, matrix: np.ndarray, *, block_rows: int | None = None):
+        self.matrix = matrix
+        self.shape = matrix.shape
+        n_cols = max(1, int(matrix.shape[1]))
+        self.block_rows = int(block_rows or max(
+            LOADING_BLOCK_ROWS, -(-LOADING_MIN_BLOCK_BYTES // (8 * n_cols))))
+        self.report: dict = {"method": "not_computed",
+                             "block_rows": self.block_rows}
+
+    def _filled(self, start: int, stop: int) -> np.ndarray:
+        block = centre_cpgs(self.matrix[start:stop])
+        block[~np.isfinite(block)] = 0.0
+        return block
+
+    def _filled_whole(self) -> np.ndarray:
+        """v2.2.0's matrix: centred in 100,000-row chunks, gaps zero-filled."""
+
+        filled = np.empty(self.shape, dtype=float)
+        for start in range(0, self.shape[0], 100_000):
+            filled[start:start + 100_000] = self._filled(start, start + 100_000)
+        return filled
+
+    def thinned(self, stride: int) -> np.ndarray:
+        """Rows ``::stride`` of the centred (not filled) residual matrix."""
+
+        rows = self.matrix[::stride]
+        out = np.empty(rows.shape, dtype=float)
+        step = CENTRE_BLOCK_ROWS or _row_block(rows.shape[1], CENTRE_BLOCK_BYTES)
+        for start in range(0, rows.shape[0], step):
+            out[start:start + step] = centre_cpgs(rows[start:start + step])
+        return out
+
+    @staticmethod
+    def _product(filled: np.ndarray, directions: np.ndarray) -> np.ndarray:
+        """The one gemm of v2.2.0's ``_loading_concentration``."""
+
+        return filled @ directions.T
+
+    def _starts(self, n_rows: int) -> list[int]:
+        m = self.block_rows
+        return list(range(0, n_rows - m, m)) + [n_rows - m]
+
+    def loadings(self, directions: np.ndarray) -> np.ndarray:
+        """``filled @ directions.T`` for the whole matrix, as v2.2.0 computes it."""
+
+        n_rows, m = self.shape[0], self.block_rows
+        test_rows = LOADING_SELFTEST_BLOCKS * m
+        if n_rows <= test_rows:
+            self.report = {"method": "whole", "block_rows": m,
+                           "self_test": "not_needed"}
+            return self._product(self._filled_whole(), directions)
+        # Self-test: a fresh M-row array, as every block is, against the same
+        # rows inside one call on the window, at each block offset of the
+        # window and at the last block's offset modulo M.
+        window = self._filled(0, test_rows)
+        reference = self._product(window, directions)
+        last = (n_rows - m) % m
+        offsets = sorted({*range(0, test_rows, m), *([last] if last else [])})
+        failed = [o for o in offsets
+                  if self._product(window[o:o + m].copy(), directions).tobytes()
+                  != reference[o:o + m].tobytes()]
+        del window, reference
+        if failed:
+            self.report = {
+                "method": "whole_after_self_test",
+                "block_rows": m,
+                "self_test": "failed",
+                "reason": f"blocks of {m} rows at offsets {failed} differ from "
+                          f"one {test_rows}-row call; using one call on the "
+                          f"whole matrix (v2.2.0's memory)",
+            }
+            return self._product(self._filled_whole(), directions)
+        out = np.empty((n_rows, directions.shape[0]), dtype=float)
+        starts = self._starts(n_rows)
+        for start in starts:
+            out[start:start + m] = self._product(self._filled(start, start + m),
+                                                 directions)
+        self.report = {"method": "blocked", "block_rows": m,
+                       "n_blocks": len(starts), "self_test": "passed"}
+        return out
+
+    def loading_concentration(self, directions: np.ndarray,
+                              quantile: float) -> np.ndarray:
+        return _concentration_from_loadings(self.loadings(directions), quantile)
 
 
 @dataclass(frozen=True)
@@ -310,9 +464,12 @@ def latent_axes(
     will not read again (it saves one matrix-sized allocation).
     """
 
-    residuals = np.asarray(residuals, dtype=float)
+    rows = residuals if isinstance(residuals, CentredRows) else None
+    if rows is None:
+        residuals = np.asarray(residuals, dtype=float)
     n_samples = residuals.shape[1]
-    raw = residuals[:: config.deflation_thin]
+    raw = (rows.thinned(config.deflation_thin) if rows is not None
+           else residuals[:: config.deflation_thin])
     n_offered_before_mask = int(raw.shape[0])
     n_masked_out = 0
     if row_mask is not None:
@@ -438,13 +595,20 @@ def latent_axes(
     # factor spreads its loading over the whole genome; a biological subgroup
     # concentrates it in marker regions and must not be deflated away.
     candidates = np.ascontiguousarray(right[:n_components])
-    if overwrite_residuals:
-        residuals[~np.isfinite(residuals)] = 0.0
-        filled_full = residuals
-    else:
-        filled_full = _fill_rows(residuals)
     quantile = config.deflation_concentration_quantile
-    concentration = _loading_concentration(filled_full, candidates, quantile)
+    if rows is not None:
+        def concentration_of(directions):
+            return rows.loading_concentration(directions, quantile)
+    else:
+        if overwrite_residuals:
+            residuals[~np.isfinite(residuals)] = 0.0
+            filled_full = residuals
+        else:
+            filled_full = _fill_rows(residuals)
+
+        def concentration_of(directions):
+            return _loading_concentration(filled_full, directions, quantile)
+    concentration = concentration_of(candidates)
 
     # The boundary the concentrations are read against. Under "absolute" it is
     # the shipped constant, so this whole block reduces to the plain
@@ -458,11 +622,7 @@ def latent_axes(
     null_concentration = np.array([], dtype=float)
     if relative and null_directions:
         null_concentration = np.concatenate([
-            _loading_concentration(
-                filled_full,
-                np.ascontiguousarray(null_right[:n_components]),
-                quantile,
-            )
+            concentration_of(np.ascontiguousarray(null_right[:n_components]))
             for null_right in null_directions
         ])
         boundary = float(

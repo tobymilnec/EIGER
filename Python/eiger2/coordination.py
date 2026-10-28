@@ -80,6 +80,7 @@ from .core import (
     _null_eligibility,
     _standardise_locations,
     centre_cpgs,
+    centre_cpgs_in_place,
     chromosome_lag_feasibility,
     chromosome_sort_permutation,
     edge_statistic,
@@ -97,6 +98,7 @@ __all__ = [
     "FDR_FORMULA",
     "FDR_FORMULA_VERSION",
     "LEGACY",
+    "LazyPermutedRows",
     "MASK_MODES",
     "MODES",
     "NEWER",
@@ -143,6 +145,12 @@ FINITE_BLOCK_BYTES = 1 << 26
 #: Rows per block for those counts; ``None`` derives it from
 #: ``FINITE_BLOCK_BYTES``. Tests and the differential harness set it small.
 FINITE_BLOCK_ROWS: int | None = None
+#: Bytes of each row chunk of the streamed adj scan (P6): the chunk and its
+#: imputed copy stay this size instead of a whole chromosome.
+SCAN_BLOCK_BYTES = 1 << 26
+#: Rows per chunk of the streamed adj scan; ``None`` derives it from
+#: ``SCAN_BLOCK_BYTES``. Tests and the differential harness set it small.
+SCAN_BLOCK_ROWS: int | None = None
 
 
 class CandidateThresholdError(ValueError):
@@ -442,6 +450,7 @@ def scan_by_chromosome(
     *,
     seed: int = 1,
     keep_statistic: bool = False,
+    low_memory: bool = False,
 ) -> ScanResult:
     """The same scan, one chromosome at a time (reference ``scan_streamed``).
 
@@ -460,6 +469,15 @@ def scan_by_chromosome(
     it is ineligible in both paths, so no region or score depends on it.
     Agreement with :func:`scan` is to floating-point round-off in the
     statistic; thresholds and regions agree exactly on the reference checks.
+
+    ``low_memory=True`` (P6) gives the same numbers bit for bit with fewer
+    temporaries: mode win centres each window in place (on a private copy
+    unless ``provider.private_rows`` says its arrays are the caller's to
+    overwrite), and mode adj streams each chromosome in row chunks with one
+    row of overlap (the covariance of adjacent rows is row-local), so it
+    never holds a whole chromosome. Rows are requested in increasing order,
+    never more than :func:`scan_lookback` rows behind the furthest row
+    already requested, so a :class:`LazyPermutedRows` provider can serve it.
     """
 
     n_cpg = len(locations)
@@ -472,6 +490,10 @@ def scan_by_chromosome(
         processing = _legacy_processing()
         stat = np.full(n_cpg - 1, np.nan)
         for _name, start, end in all_blocks:
+            if low_memory:
+                _legacy_streamed(provider, start, end, stat, processing,
+                                 profile.impute_row_means)
+                continue
             work = provider(start, end)
             if profile.impute_row_means:
                 work = _mean_impute(work)
@@ -499,7 +521,13 @@ def scan_by_chromosome(
         offered = 0
         for name, start, end in all_blocks:
             lo, hi = max(start - pad, 0), min(end + pad, n_cpg)
-            residuals = centre_cpgs(provider(lo, hi))
+            if low_memory:
+                residuals = provider(lo, hi)
+                if not getattr(provider, "private_rows", False):
+                    residuals = np.array(residuals, dtype=float, copy=True)
+                centre_cpgs_in_place(residuals)
+            else:
+                residuals = centre_cpgs(provider(lo, hi))
             padded_stat = edge_statistic(residuals, cfg)
             stat[start:end - 1] = padded_stat[start - lo:end - 1 - lo]
             del padded_stat
@@ -543,6 +571,55 @@ def scan_by_chromosome(
         raise ValueError(profile.kind)
 
     return _finish(stat, eligible, threshold, profile, keep_statistic, diagnostics)
+
+
+def _legacy_streamed(provider, start, end, stat, processing, impute) -> None:
+    """The adj statistic of rows ``start:end`` in chunks (P6), into ``stat``.
+
+    Edge j is the covariance of rows j and j + 1 after row-local imputation,
+    so a chunk of rows ``s:e + 1`` gives edges ``s:e`` exactly.
+    """
+
+    if end - start < 2:
+        return
+    width = getattr(provider, "n_columns", None)
+    step = SCAN_BLOCK_ROWS or (
+        max(1, SCAN_BLOCK_BYTES // max(1, 8 * width)) if width else 65_536
+    )
+    for s in range(start, end - 1, step):
+        e = min(s + step, end - 1)
+        work = provider(s, e + 1)
+        if impute:
+            work = _mean_impute(work)
+        piece = np.asarray(processing.covariance_blocks(work, pairwise=False),
+                           float)
+        stat[s:e] = piece[: e - s]
+        del work, piece
+
+
+class _RowsOf:
+    """``provider(a, b)``: rows ``a:b`` of a matrix as float64 (a view if
+    possible, as in v2.2.0); ``n_columns`` sizes the streamed adj chunks."""
+
+    def __init__(self, source: np.ndarray) -> None:
+        self.source = source
+        self.n_columns = int(source.shape[1])
+
+    def __call__(self, a: int, b: int) -> np.ndarray:
+        return np.asarray(self.source[a:b], dtype=float)
+
+
+def scan_lookback(profile: CallerProfile) -> int:
+    """How far behind its furthest request a low-memory scan may ask for rows.
+
+    Mode win pads each chromosome by ``max(window, 2)`` rows on both sides,
+    so the next window starts twice that before the furthest row read; the
+    streamed adj scan re-reads one row.
+    """
+
+    if profile.kind == "newer":
+        return 2 * max(profile.window, 2)
+    return 1
 
 
 # --------------------------------------------------------------------------
@@ -664,6 +741,112 @@ def permute_rows_into(
 # --------------------------------------------------------------------------
 # the estimator
 # --------------------------------------------------------------------------
+
+
+class LazyPermutedRows:
+    """The rows of one permuted matrix, made as a scan reads them (P1).
+
+    v2.2.0 permutes the whole matrix into a second buffer
+    (:func:`permute_rows_into`), then scans it. This provider instead permutes
+    rows only when ``provider(start, stop)`` asks for them, strictly in
+    increasing row order, with exactly the generator calls
+    :func:`permute_rows_into` makes: ``rng.permuted`` row by row, or the
+    mask-fixed sort keys ``rng.random`` row by row, whose consumption does not
+    depend on where chunks are cut. The fully-observed shortcut of mask-fixed
+    is decided for the whole matrix (``all_observed``), as v2.2.0 does. Rows a
+    scan never asks for are permuted and dropped when it moves past them, and
+    :meth:`finish` does the same for any rows after the last request, so the
+    generator ends each permutation in v2.2.0's state.
+
+    Only the requested rows and the last ``keep_rows`` rows (a scan's
+    look-back, :func:`scan_lookback`) are held. Asking for a row older than
+    that is an error. Returned arrays are float64 and private to the caller
+    (``private_rows``), so a scan may centre them in place.
+    """
+
+    private_rows = True
+
+    def __init__(
+        self,
+        base: np.ndarray,
+        rng: np.random.Generator,
+        mask_mode: str = "values_with_mask",
+        *,
+        all_observed: bool | None = None,
+        chunk_rows: int = 200_000,
+        keep_rows: int = 0,
+    ) -> None:
+        if mask_mode not in MASK_MODES:
+            raise ValueError(f"mask_mode must be one of {MASK_MODES}")
+        if chunk_rows < 1:
+            raise ValueError("chunk_rows must be at least 1")
+        self.base = base
+        self.rng = rng
+        self.chunk_rows = int(chunk_rows)
+        self.keep_rows = int(keep_rows)
+        self.n_rows = int(base.shape[0])
+        self.n_columns = int(base.shape[1])
+        shortcut = mask_mode == "values_with_mask"
+        if not shortcut:
+            shortcut = all_finite(base) if all_observed is None else all_observed
+        self.shortcut = bool(shortcut)
+        self.done = 0
+        self.tail = base[:0].copy()
+        self.peak_rows = 0
+
+    def _permute(self, start: int, stop: int, out: np.ndarray) -> None:
+        """Rows ``start:stop`` permuted into ``out``, in v2.2.0's draw order."""
+
+        for s in range(start, stop, self.chunk_rows):
+            e = min(s + self.chunk_rows, stop)
+            if self.shortcut:
+                self.rng.permuted(self.base[s:e], axis=1,
+                                  out=out[s - start:e - start])
+            else:
+                block = np.asarray(self.base[s:e], dtype=float)
+                out[s - start:e - start] = _mask_fixed_rows(
+                    block, np.isfinite(block), self.rng)
+
+    def _skip_to(self, row: int) -> None:
+        """Permute and drop rows ``done:row``, which no request will need."""
+
+        while self.done < row:
+            stop = min(self.done + self.chunk_rows, row)
+            scratch = np.empty((stop - self.done, self.base.shape[1]),
+                               dtype=self.base.dtype)
+            self._permute(self.done, stop, scratch)
+            self.done = stop
+        self.tail = self.base[:0].copy()
+
+    def __call__(self, start: int, stop: int) -> np.ndarray:
+        if not 0 <= start <= stop <= self.n_rows:
+            raise ValueError(f"rows {start}:{stop} outside 0:{self.n_rows}")
+        if start > self.done:
+            self._skip_to(start)
+        tail_start = self.done - self.tail.shape[0]
+        if start < tail_start:
+            raise RuntimeError(
+                f"lazy permutation: row {start} was requested after it was "
+                f"released (rows from {tail_start} are kept)"
+            )
+        out = np.empty((stop - start, self.base.shape[1]), dtype=self.base.dtype)
+        have = max(0, min(self.done, stop) - start)
+        if have:
+            out[:have] = self.tail[start - tail_start:start - tail_start + have]
+        if stop > self.done:
+            self._permute(self.done, stop, out[self.done - start:])
+            keep_from = max(stop - self.keep_rows, 0)
+            older = self.tail[max(keep_from - tail_start, 0):start - tail_start] \
+                if keep_from < start else self.tail[:0]
+            self.tail = np.concatenate([older, out[max(keep_from - start, 0):]])
+            self.done = stop
+        self.peak_rows = max(self.peak_rows, stop - start)
+        return out if out.dtype == np.float64 else out.astype(np.float64)
+
+    def finish(self) -> None:
+        """Advance the generator through every row not yet permuted."""
+
+        self._skip_to(self.n_rows)
 
 
 @dataclass
@@ -1028,16 +1211,18 @@ def call_coordinated_regions(
     execution = execution or ExecutionConfig()
     execution.validate()
     cpu_started = time.process_time()
+    paths: dict[str, Any] = {}
     with MemoryMonitor() as memory:
         run = _call_coordinated_regions(
             betas, locations, sample_names=sample_names, config=config,
             progress=progress, coordinate_system=coordinate_system,
+            low_memory=bool(execution.low_memory), paths=paths,
         )
     # v2.3.0 blocks, outside identity (compare_runs): how the run executed.
     run.manifest["execution"] = execution_block(
         execution, cpu_seconds=time.process_time() - cpu_started
     )
-    run.manifest["memory"] = memory.report()
+    run.manifest["memory"] = {**memory.report(), "paths": paths}
     run.manifest["reproducibility"] = reproducibility_block()
     return run
 
@@ -1050,8 +1235,16 @@ def _call_coordinated_regions(
     config: RegionFdrConfig | None,
     progress: Callable[[str], None] | None,
     coordinate_system: str,
+    low_memory: bool = False,
+    paths: dict | None = None,
 ) -> RegionFdrRun:
-    """The body of :func:`call_coordinated_regions` (the v2.2.0 code path)."""
+    """The body of :func:`call_coordinated_regions` (the v2.2.0 code path).
+
+    ``low_memory`` selects the 2.3.0 memory paths (P1, P2, P6), which give
+    the same results; ``paths`` receives which ones ran, for ``memory.paths``.
+    """
+
+    paths = {} if paths is None else paths
 
     config = config or RegionFdrConfig()
     config.validate()
@@ -1074,13 +1267,13 @@ def _call_coordinated_regions(
         raise ValueError("at least two CpGs are required after filtering")
 
     def provider(source: np.ndarray) -> Callable[[int, int], np.ndarray]:
-        return lambda a, b: np.asarray(source[a:b], dtype=float)
+        return _RowsOf(source)
 
     def run_scan(source: np.ndarray, seed: int, keep_statistic: bool = False):
         if config.scan_mode == "chromosome":
             return scan_by_chromosome(
                 provider(source), frame, profile, seed=seed,
-                keep_statistic=keep_statistic,
+                keep_statistic=keep_statistic, low_memory=low_memory,
             )
         return scan(np.asarray(source, dtype=float), frame, profile, seed=seed,
                     keep_statistic=keep_statistic)
@@ -1104,10 +1297,15 @@ def _call_coordinated_regions(
         say(f"axis annotations ({config.axis_mode}) on {n_candidates:,} "
             "candidate regions")
         t1 = time.perf_counter()
+        axis_report: dict = {}
         axis_columns, axis_manifest = annotate_axes(
             base, observed.regions, mode=config.axis_mode,
             random_seed=config.random_seed, target_fdr=config.axis_target_fdr,
+            low_memory=low_memory, report=axis_report,
         )
+        paths["axis_loadings"] = axis_report
+        if axis_report.get("self_test") == "failed":
+            say(f"axis loadings: {axis_report['reason']}")
         t_axis = time.perf_counter() - t1
     else:
         axis_columns, axis_manifest = empty_axis_columns(
@@ -1123,9 +1321,18 @@ def _call_coordinated_regions(
         status = "discovery_only"
     elif n_candidates == 0:
         status = "no_candidates"
+    lazy = low_memory and config.scan_mode == "chromosome"
+    paths.update({
+        "low_memory": bool(low_memory),
+        "permutation": ("lazy_per_chromosome" if lazy else "genome_buffer")
+        if run_permutations else "not_run",
+        "scan": ("adj_streamed" if profile.kind == "legacy"
+                 else "win_centred_in_place")
+        if low_memory and config.scan_mode == "chromosome" else "v2.2.0",
+    })
     if run_permutations:
         rng = np.random.default_rng(config.permutation_seed)
-        buffer = np.empty_like(base)
+        buffer = None if lazy else np.empty_like(base)
         all_observed = (
             all_finite(base) if config.mask_mode == "mask_fixed" else None
         )
@@ -1135,12 +1342,23 @@ def _call_coordinated_regions(
         for b in range(1, b_total + 1):
             internal_seed = config.random_seed + b
             try:
-                permute_rows_into(
-                    base, buffer, rng, config.mask_mode,
-                    chunk_rows=config.permutation_chunk_rows,
-                    all_observed=all_observed,
-                )
-                result = run_scan(buffer, internal_seed)
+                if lazy:
+                    rows = LazyPermutedRows(
+                        base, rng, config.mask_mode, all_observed=all_observed,
+                        chunk_rows=config.permutation_chunk_rows,
+                        keep_rows=scan_lookback(profile),
+                    )
+                    result = scan_by_chromosome(rows, frame, profile,
+                                                seed=internal_seed,
+                                                low_memory=True)
+                    rows.finish()
+                else:
+                    permute_rows_into(
+                        base, buffer, rng, config.mask_mode,
+                        chunk_rows=config.permutation_chunk_rows,
+                        all_observed=all_observed,
+                    )
+                    result = run_scan(buffer, internal_seed)
             except Exception as exc:
                 raise PermutationScanError(
                     f"permutation scan {b} of {b_total} failed "

@@ -29,6 +29,7 @@ def test_default_is_serial_numpy():
     execution.validate()
     assert execution.to_dict() == {
         "threads": 1, "workers": 1, "fast_paths": "off", "temp_dir": None,
+        "low_memory": True,
     }
     assert FAST_PATH_MODES == ("off", "auto", "require")
 
@@ -133,3 +134,11 @@ def test_invalid_execution_fails_before_any_work(data):
             progress=calls.append, execution=ExecutionConfig(threads=2),
         )
     assert calls == []
+
+
+@pytest.mark.parametrize("value", [0, 1, "yes", None])
+def test_low_memory_must_be_a_bool(value):
+    with pytest.raises(ValueError, match="low_memory must be True or False"):
+        ExecutionConfig(low_memory=value).validate()
+    ExecutionConfig(low_memory=False).validate()
+    assert ExecutionConfig(low_memory=np.bool_(False)).to_dict()["low_memory"] is False
