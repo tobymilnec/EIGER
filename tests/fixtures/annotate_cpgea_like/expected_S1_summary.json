@@ -1,0 +1,56 @@
+{
+ "run_dir": "/var/folders/qx/vj7pdgzn161d8wfjtwfmv7200000gn/T/annotate-fixture-1ktru0c_/run_S1",
+ "split": "S1",
+ "discovery_set": "disc_A",
+ "validation_set": "val_S1",
+ "calls_file": "/var/folders/qx/vj7pdgzn161d8wfjtwfmv7200000gn/T/annotate-fixture-1ktru0c_/run_S1/calls.tsv",
+ "calls_sha256": "f7e4ecef9612dbc48b1fc27d2b49dedf4c66e9dd62756366d9d40bf08389129f",
+ "n_calls": 1720,
+ "status": "ok",
+ "n_validation_donors": 10,
+ "n_discovery_donors": 10,
+ "n_disc_estimable": 1492,
+ "n_assessable": 1474,
+ "n_not_assessable": 246,
+ "frac_assessable": 0.8569767441860465,
+ "n_replicated": 639,
+ "frac_replicated": 0.4335142469470828,
+ "n_sign_concordant": 1061,
+ "frac_sign_concordant": 0.7198100407055631,
+ "n_strong": 502,
+ "frac_strong": 0.3405698778833107,
+ "pearson_disc_val_delta": 0.9907603988272025,
+ "spearman_disc_val_delta": 0.8157964838892837,
+ "ols_slope_val_on_disc": 0.9913368089724044,
+ "median_abs_disc_delta": 0.018877975642681122,
+ "median_abs_val_delta": 0.018120584636926652,
+ "donor_bootstrap": {
+  "n_boot": 1000,
+  "seed": 20260929,
+  "frac_replicated_ci95": [
+   0.4389416553595658,
+   0.49458955223880596
+  ],
+  "frac_sign_concordant_ci95": [
+   0.7021709633649932,
+   0.73202170963365
+  ]
+ },
+ "block_bootstrap": {
+  "block_bp": 5000000,
+  "n_blocks": 1,
+  "n_boot": 1000,
+  "frac_replicated_ci95": [
+   0.4335142469470828,
+   0.4335142469470828
+  ],
+  "frac_sign_concordant_ci95": [
+   0.7198100407055631,
+   0.7198100407055631
+  ],
+  "pearson_ci95": [
+   0.9907603988272025,
+   0.9907603988272025
+  ]
+ }
+}

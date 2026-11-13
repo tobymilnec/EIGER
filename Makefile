@@ -189,6 +189,7 @@ wheel-gate: ## The full installed-wheel gate: build, audit, default and legacy i
 	$(smoke_newer) && \
 	$(smoke_matrix) && \
 	$(smoke_convert) && \
+	$(smoke_annotate) && \
 	$(smoke_legacy_needs_extra) && \
 	$(call wheel_legacy_extra,wheel-gate) && \
 	$(call wheel_imports,wheel-gate,--legacy) && \
@@ -232,6 +233,23 @@ echo "[smoke] eiger2 call --matrix (single-table input)" && \
 $(smoke_check) --profile newer && \
 cmp -s "$$OUT/regions.csv" "$$TMP/out_newer/regions.csv" && \
 echo "[smoke] --matrix regions.csv identical to --betas/--locations"
+endef
+
+# eiger2 annotate on the default run's regions, with the example's labels:
+# it must write its tables and label the calling-sample inference.
+define smoke_annotate
+OUT="$$TMP/out_annotate" && \
+echo "[smoke] eiger2 annotate" && \
+$$SMOKE_EIGER2 annotate --regions "$$TMP/out_newer/regions.csv" \
+    --betas "$$DATA/betas.tsv" --locations "$$DATA/cpgs.tsv" \
+    --labels "$$DATA/labels.tsv" --contrast high,low --n-permutations 999 \
+    --out "$$OUT" --quiet > /dev/null && \
+test -s "$$OUT/annotations.csv" && test -s "$$OUT/annotated_regions.bed" && \
+$$SMOKE_PY -c "import json, sys; m = json.load(open(sys.argv[1])); \
+assert m['inference'] == 'selective (calling samples)', m['inference']; \
+assert m['test'] == 'permutation' and m['same_matrix_as_call'] is True" \
+    "$$OUT/annotate_manifest.json" && \
+echo "[smoke] annotations.csv written; calling-sample inference labelled"
 endef
 
 # eiger2 convert, then eiger2 call on its .npy output: identical to the text
@@ -309,6 +327,7 @@ smoke: ## Every documented command over one generated temporary input
 	$(smoke_newer) && \
 	$(smoke_matrix) && \
 	$(smoke_convert) && \
+	$(smoke_annotate) && \
 	$(smoke_legacy) && \
 	$(smoke_compare)
 

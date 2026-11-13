@@ -28,6 +28,11 @@ Modes
 ``eiger2 compare``
     Base-pair overlap between two existing ``regions.csv`` files.
 
+``eiger2 annotate``
+    Attach group labels to called regions: per region, the difference in mean
+    methylation between two groups, a test and a BH q-value; optionally a
+    two-stage discovery/validation design that tests replication.
+
 ``eiger2 convert``
     Parse a text matrix once and save it as ``.npy`` (plus its sample list,
     coordinates and provenance) for faster ``eiger2 call --betas X.npy`` runs
@@ -39,6 +44,9 @@ Examples
     eiger2 call --betas betas.tsv --locations cpgs.bed --out adj/ --mode adj
     eiger2 compare --regions-a results/regions.csv \\
         --regions-b adj/regions.csv --out comparison/
+    eiger2 annotate --regions results/regions.csv --betas betas.tsv \\
+        --locations cpgs.bed --labels labels.tsv --contrast tumour,normal \\
+        --out annotation/
     eiger2 convert --betas betas.tsv --locations cpgs.bed --out betas.npy
     eiger2 call --betas betas.npy --samples betas.samples.tsv \\
         --locations betas.locations.tsv --out results/
@@ -696,6 +704,172 @@ def command_call(args: argparse.Namespace) -> int:
 
 
 # --------------------------------------------------------------------------
+# eiger2 annotate
+# --------------------------------------------------------------------------
+
+
+def _read_labels(path: Path) -> pd.DataFrame:
+    return _read_table(path, dtype=str, keep_default_na=False)
+
+
+def _bed_rows(passing: pd.DataFrame, coordinate_system: str, two_stage: bool):
+    """BED lines (0-based half-open) of the annotated regions."""
+
+    shift = 1 if coordinate_system == "1-based" else 0
+    direction = passing["disc_direction" if two_stage else "direction"]
+    for (_, row), sign in zip(passing.iterrows(), direction, strict=True):
+        yield (f"{row['chr']}\t{int(row['start']) - shift}\t"
+               f"{int(row['end']) - shift}\t{row['region_id']}|{sign}\t0\t.")
+
+
+def command_annotate(args: argparse.Namespace) -> int:
+    """``eiger2 annotate``: group contrasts of called regions."""
+
+    from . import annotate as annotate_module
+
+    contrast = tuple(part.strip() for part in args.contrast.split(","))
+    if len(contrast) != 2 or not all(contrast):
+        raise SystemExit("[eiger2] error: --contrast takes CASE,REFERENCE "
+                         "(delta_beta = CASE - REFERENCE)")
+    regions_path = _require_file(Path(args.regions), "--regions")
+    labels_path = _require_file(Path(args.labels), "--labels")
+    call_manifest_path = regions_path.parent / "run_manifest.json"
+    call = (json.loads(call_manifest_path.read_text())
+            if call_manifest_path.is_file() else None)
+    call_samples = ((call or {}).get("inputs") or {}).get("samples")
+    call_cs = ((call or {}).get("input") or {}).get("coordinate_system", "unspecified")
+    coordinate_system = args.coordinate_system
+    if ("unspecified" not in (coordinate_system, call_cs)
+            and coordinate_system != call_cs):
+        raise SystemExit(
+            f"[eiger2] error: the regions were called on {call_cs} coordinates but "
+            f"--coordinate-system says the matrix is {coordinate_system}; convert "
+            f"one of them first")
+    if coordinate_system == "unspecified":
+        coordinate_system = call_cs
+    config = annotate_module.AnnotateConfig(
+        contrast=contrast,
+        pair_column=args.pair_column,
+        test=args.test,
+        n_permutations=args.n_permutations,
+        seed=args.seed,
+        select=args.select,
+        min_cpg=args.min_cpg,
+        min_cpg_frac=args.min_cpg_frac,
+        min_samples_frac=args.min_samples_frac,
+        min_delta=args.min_delta,
+        max_q=None if args.max_q is None or args.max_q >= 1 else args.max_q,
+        discovery_split=args.discovery_split,
+        validation_split=args.validation_split,
+        labels_source=args.labels_source,
+        allow_invalid_inference=args.allow_invalid_inference,
+    )
+    try:
+        config.validate()
+    except ValueError as exc:
+        raise SystemExit(f"[eiger2] error: {exc}") from None
+
+    git_provenance = _git_provenance()
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    matrix, locations, samples, input_paths = _resolve_inputs(args)
+    regions = pd.read_csv(regions_path)
+    labels = _read_labels(labels_path)
+    say = (lambda _m: None) if args.quiet else (
+        lambda m: print(f"[eiger2] {m}", file=sys.stderr, flush=True))
+    started = time.perf_counter()
+    try:
+        result = annotate_module.annotate_regions(
+            regions, matrix, locations, samples, labels, config,
+            call_samples=call_samples,
+        )
+    except ValueError as exc:
+        print(f"[eiger2] error: {exc}", file=sys.stderr)
+        return 1
+    elapsed = time.perf_counter() - started
+    for note in result.summary["notes"]:
+        say(f"note: {note}")
+
+    _write_csv(result.table, out / "annotations.csv")
+    _write_csv(result.passing, out / "annotated_regions.csv")
+    with open(out / "annotated_regions.bed", "w") as handle:
+        handle.write(f'track name=eiger_annotate description="EIGER annotate '
+                     f'{contrast[0]} vs {contrast[1]}; name = region_id|direction"\n')
+        for line in _bed_rows(result.passing, coordinate_system, config.two_stage):
+            handle.write(line + "\n")
+    written = ["annotations.csv", "annotated_regions.csv", "annotated_regions.bed",
+               "annotate_summary.json"]
+    if args.write_region_betas:
+        np.save(out / "region_betas.npy", result.region_values)
+        result.table[["region_id"]].to_csv(out / "region_betas_regions.tsv",
+                                           sep="\t", index=False)
+        pd.DataFrame({"sample": result.region_value_samples}).to_csv(
+            out / "region_betas_samples.tsv", sep="\t", index=False)
+        written += ["region_betas.npy", "region_betas_regions.tsv",
+                    "region_betas_samples.tsv"]
+    written.append("annotate_manifest.json")
+
+    digests = {p: _sha256(p) for p in input_paths}
+    call_digests = [f.get("sha256") for f in ((call or {}).get("inputs") or {})
+                    .get("files", [])]
+    summary = {
+        **result.summary,
+        "call": None if call is None else {
+            "mode": call.get("mode"),
+            "status": call.get("status"),
+            # The run-level local-vs-global indicator (V4-10); the per-region
+            # one is axis_effect, carried into annotations.csv.
+            "threshold_ratio": call.get("threshold_ratio"),
+        },
+    }
+    (out / "annotate_summary.json").write_text(
+        json.dumps(_json_safe(summary), indent=2, default=str))
+    manifest = {
+        "annotate_schema": annotate_module.ANNOTATE_SCHEMA,
+        "software_version": __version__,
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "command": " ".join(sys.argv),
+        "source": {**git_provenance,
+                   "package_path": str(Path(__file__).resolve().parent)},
+        "inputs": {
+            "regions": {"path": str(regions_path), "sha256": _sha256(regions_path)},
+            "call_manifest": None if call is None else {
+                "path": str(call_manifest_path),
+                "sha256": _sha256(call_manifest_path)},
+            "labels": {"path": str(labels_path), "sha256": _sha256(labels_path)},
+            "files": [{"path": str(p), "sha256": digests[p]} for p in input_paths],
+            "n_rows": int(matrix.shape[0]),
+            "samples": [str(s) for s in samples],
+            "samples_sha256": samples_sha256(samples),
+        },
+        "same_matrix_as_call": (
+            None if not call_digests
+            else sorted(digests.values()) == sorted(call_digests)),
+        "coordinate_system": coordinate_system,
+        **result.details,
+        "environment": _environment(),
+        "outputs": written,
+        "runtime_seconds": elapsed,
+    }
+    (out / "annotate_manifest.json").write_text(
+        json.dumps(_json_safe(manifest), indent=2, default=str))
+
+    counts = result.summary["counts"]
+    print(f"[eiger2] regions    : {counts['selected_regions']} "
+          f"({args.select}) of {counts['input_regions']}")
+    print(f"[eiger2] test       : {result.details['test']} "
+          f"({result.details['inference']})")
+    print(f"[eiger2] assessable : {counts['assessable']}; BH family "
+          f"{result.summary['bh_family']['size']}")
+    if config.two_stage:
+        print(f"[eiger2] replicated : {counts['replicated']} "
+              f"(strong {counts['strong']})")
+    print(f"[eiger2] annotated  : {counts['annotated']}")
+    print(f"[eiger2] written to : {out}")
+    return 0
+
+
+# --------------------------------------------------------------------------
 # eiger2 convert
 # --------------------------------------------------------------------------
 
@@ -932,6 +1106,9 @@ RETIRED_OPTIONS: dict[str, str] = {
 }
 
 
+#: ``eiger2 annotate --test`` choices (``eiger2.annotate.TESTS``).
+TEST_CHOICES = ("auto", "paired-t", "welch", "wilcoxon", "mwu", "permutation")
+
 _LEGACY_WITH_WIN = ("--legacy is an alias of --mode adj and cannot be combined "
                     "with --mode win")
 
@@ -1124,6 +1301,101 @@ def build_parser() -> argparse.ArgumentParser:
         retired.add_argument(option, action=_RetiredOption, nargs="?",
                              help=argparse.SUPPRESS)
     call.set_defaults(func=command_call)
+
+    annotate = sub.add_parser(
+        "annotate", help="group contrasts (delta beta, test, q-value) of called "
+                         "regions",
+        description="Attach group labels to the regions of an eiger2 call run. "
+                    "Each region's CpGs are found in the matrix by coordinates; "
+                    "delta_beta = mean(CASE) - mean(REFERENCE), or the mean "
+                    "paired difference with --pair-column. On the samples used "
+                    "for calling, delta_beta is inflated and the results are "
+                    "not replication: use two-stage mode (--discovery-split, "
+                    "--validation-split) for held-out testing.",
+    )
+    a_in = annotate.add_argument_group("inputs")
+    a_in.add_argument("--regions", required=True,
+                      help="regions.csv (or discoveries.csv) of an eiger2 call "
+                           "run; its run_manifest.json is read from the same "
+                           "directory when present")
+    a_in.add_argument("--matrix", help="single table with coordinates and samples")
+    a_in.add_argument("--betas", help="CpG-by-sample matrix (text or .npy)")
+    a_in.add_argument("--locations", help="coordinates for --betas")
+    a_in.add_argument("--locations-no-header", dest="locations_no_header",
+                      action="store_true", help="the coordinate file has no header")
+    a_in.add_argument("--samples", help="with a .npy --betas: its sample list")
+    a_in.add_argument("--lut", help="with uint8 codes as --betas: X.lut.npy")
+    a_in.add_argument("--coordinate-system", dest="coordinate_system",
+                      choices=list(COORDINATE_SYSTEMS), default="unspecified",
+                      help="what the matrix coordinates mean (default: as the "
+                           "call recorded); used for the BED output")
+    a_in.add_argument("--labels", required=True,
+                      help="TSV/CSV with columns sample, group, and optionally a "
+                           "pair column and 'split'")
+    a_in.add_argument("--labels-source", dest="labels_source",
+                      choices=["external", "derived"], default="external",
+                      help="'derived': the labels came from the data (for "
+                           "example clusters); then p- and q-values are left "
+                           "missing unless two-stage")
+    a_in.add_argument("--allow-invalid-inference", dest="allow_invalid_inference",
+                      action="store_true",
+                      help="with --labels-source derived: keep p- and q-values, "
+                           "labelled invalid_for_inference")
+    a_test = annotate.add_argument_group("contrast and test")
+    a_test.add_argument("--contrast", required=True,
+                        help="CASE,REFERENCE: delta_beta = CASE - REFERENCE")
+    a_test.add_argument("--pair-column", dest="pair_column", default=None,
+                        help="labels column pairing samples (one CASE and one "
+                             "REFERENCE per pair), e.g. donor")
+    a_test.add_argument("--test", choices=["default", *TEST_CHOICES],
+                        default="default",
+                        help="'default': 'permutation' on the calling samples, "
+                             "'auto' (paired-t with pairs, else welch) on held-out "
+                             "samples and in two-stage mode")
+    a_test.add_argument("--n-permutations", dest="n_permutations", type=int,
+                        default=9999,
+                        help="label permutations or sign flips (default 9999; "
+                             "all of them when there are fewer)")
+    a_test.add_argument("--seed", type=int, default=1,
+                        help="seed of the permutations (default 1)")
+    a_test.add_argument("--select", choices=["selected", "all"], default="selected",
+                        help="'selected' (default): regions with "
+                             "coordination_selected; 'all': every candidate")
+    a_test.add_argument("--min-cpg", dest="min_cpg", type=int, default=2,
+                        help="a sample's region value needs at least this many "
+                             "observed CpGs (default 2) ...")
+    a_test.add_argument("--min-cpg-frac", dest="min_cpg_frac", type=float,
+                        default=0.5,
+                        help="... and this fraction of the region's CpGs "
+                             "(default 0.5)")
+    a_test.add_argument("--min-samples-frac", dest="min_samples_frac", type=float,
+                        default=0.8,
+                        help="a region is assessable when usable pairs (or "
+                             "samples per group) are at least this fraction of "
+                             "those labelled (default 0.8)")
+    a_test.add_argument("--min-delta", dest="min_delta", type=float, default=0.10,
+                        help="effect filter |delta_beta| (default 0.10); in "
+                             "two-stage mode applied to the discovery effect "
+                             "before BH")
+    a_test.add_argument("--max-q", dest="max_q", type=float, default=0.05,
+                        help="q-value filter for annotated_regions.csv (default "
+                             "0.05; 1 disables)")
+    a_test.add_argument("--discovery-split", dest="discovery_split", default=None,
+                        help="two-stage mode: the 'split' value of the discovery "
+                             "samples")
+    a_test.add_argument("--validation-split", dest="validation_split",
+                        default=None,
+                        help="two-stage mode: the 'split' value of the held-out "
+                             "samples")
+    a_out = annotate.add_argument_group("output")
+    a_out.add_argument("--write-region-betas", dest="write_region_betas",
+                       action="store_true",
+                       help="also write the region x sample values "
+                            "(region_betas.npy with two index TSVs)")
+    a_out.add_argument("--out", required=True, help="output directory")
+    a_out.add_argument("--quiet", action="store_true",
+                       help="no notes on stderr")
+    annotate.set_defaults(func=command_annotate)
 
     convert = sub.add_parser(
         "convert", help="save a text matrix as .npy for faster eiger2 call runs",

@@ -372,6 +372,128 @@ matrix. Measure a representative subset before sizing a whole-genome job. Severa
 and hundreds of samples take hours. Permutation scans run serially. Progress
 and an estimate of the remaining time go to stderr.
 
+## Annotating regions with groups (`eiger2 annotate`)
+
+EIGER calls regions without labels. `eiger2 annotate` attaches labels
+afterwards: for every called region it reports the difference in mean
+methylation between two groups, a test of that difference and a
+Benjamini-Hochberg q-value.
+
+```sh
+eiger2 annotate --regions results/regions.csv \
+    --betas betas.tsv --locations cpgs.tsv \
+    --labels labels.tsv --contrast tumour,normal --pair-column donor \
+    --out annotation
+```
+
+**Inputs.**
+
+* `--regions`: a `regions.csv` (or `discoveries.csv`) of an `eiger2 call` run.
+  Its `run_manifest.json` is read from the same directory when present, for
+  the calling samples, the coordinate system and the run's threshold ratio.
+* The matrix: `--betas`/`--locations`, `--matrix`, or a `.npy` with
+  `--samples` (and `--lut` for codes), as for `eiger2 call`. It may be the
+  calling matrix or another one with held-out samples.
+* `--labels`: a TSV or CSV with columns `sample` and `group`, optionally a pair
+  column (`--pair-column`) and `split`. Every labelled sample must be in the
+  matrix. Matrix samples without labels, and samples of other groups, are left
+  out and counted.
+
+**What is computed.**
+
+* **Region CpGs.** A region's CpGs are found in the matrix by coordinates: the
+  rows on its chromosome with `start` at or after the region's start and `end`
+  at or before its end (`n_cpg_matrix`; `n_cpg_differs` flags a difference
+  from the call). A sample's region value is the mean of its observed CpGs,
+  usable when at least `max(--min-cpg, ceil(--min-cpg-frac x n_cpg_matrix))`
+  are observed (defaults 2 and 0.5).
+* **`delta_beta`** = mean(CASE) - mean(REFERENCE) for `--contrast CASE,REFERENCE`.
+  With `--pair-column`, it is the mean over usable pairs of (CASE -
+  REFERENCE); a pair needs exactly one sample of each group.
+* **Assessable.** A region is assessable when its usable pairs (or, unpaired,
+  usable samples in each group) are at least `--min-samples-frac` (0.8) of
+  those labelled.
+* **Tests** (`--test`):
+  * `paired-t` (pairs) or `welch` (unpaired), with a 95 % t-interval for
+    `delta_beta`;
+  * `wilcoxon` (signed rank; pairs) or `mwu` (Mann-Whitney U, asymptotic
+    with tie correction; unpaired);
+  * `permutation`: sign flips of the pair differences, or permutations of
+    the group labels, `--n-permutations` (9,999) of them from `--seed`, all
+    of them when there are fewer. p = (1 + #{|T*| >= |T|}) / (1 + N).
+    `p_min_achievable` is the smallest p the test can give.
+  * The default is `permutation` on the samples used for calling, and `auto`
+    (`paired-t` with pairs, otherwise `welch`) for held-out samples and in
+    two-stage mode.
+  * A zero variance gives p = 1 when `delta_beta` is 0 and p = 0 otherwise,
+    flagged `degenerate_variance`.
+* **q-values.** BH over every assessable region of the selection
+  (`--select selected`, the default, or `all`), **before** the `--min-delta`
+  filter.
+* **`annotated_regions.csv`** keeps the assessable regions with
+  |`delta_beta`| >= `--min-delta` (0.10) and q <= `--max-q` (0.05; 1 turns
+  the q filter off).
+
+**Two-stage mode.** Give the labels a `split` column and pass
+`--discovery-split D --validation-split V`. The discovery samples give each
+region's `disc_delta_beta` and direction. The validation samples are tested.
+The BH family is the assessable regions whose discovery |`delta_beta`| is at
+least `--min-delta`. A region is `replicated` when its validation q-value is
+at most `--max-q` and the validation effect has the discovery direction, and
+`strong` when it is also at least 0.10. This is the held-out analysis of the
+CPGEA benchmark, and `annotate` reproduces it (`tests/test_annotate_reproduction.py`).
+
+**Outputs** (in `--out`):
+
+* `annotations.csv`: every selected region, with the region columns,
+  `coordination_qvalue` and `axis_effect` carried over, per-group counts,
+  means and SDs, `delta_beta` and its interval, `direction` (`hyper`, `hypo`
+  or `none`), the test, `statistic`, `pvalue`, `qvalue`, `assessable`,
+  `passes_min_delta` and `degenerate_variance`. In two-stage mode the
+  discovery columns start with `disc_` and the tested ones with `val_`, and
+  `sign_concordant`, `replicated` and `strong` are added.
+* `annotated_regions.csv` and `annotated_regions.bed`. The BED is 0-based and
+  half-open; it uses the coordinate system recorded by the call or given with
+  `--coordinate-system`, and its name field is `region_id|direction`.
+* `annotate_summary.json`: counts at each step, the BH family, the test, the
+  `inference` label, `sample_overlap_with_call`, and the call's threshold
+  ratio.
+* `annotate_manifest.json`: inputs and their SHA-256, the options, the design,
+  `same_matrix_as_call`, `inference` (`selective (calling samples)`,
+  `held-out` or `unknown (call manifest lacks sample names)`) and
+  `labels_source`.
+* With `--write-region-betas`: `region_betas.npy` (regions x samples, NaN where
+  not usable) with `region_betas_regions.tsv` and `region_betas_samples.tsv`.
+
+**Interpreting `annotate` on the samples used for calling.** EIGER chooses regions without labels, and its choice does not depend on the order of the samples. For a region whose methylation is unrelated to the groups, the group labels are therefore still randomly assigned after EIGER's selection. A permutation p-value (`--test permutation`) computed on the calling samples is valid, and the t-tests are approximately valid. Three things are **not** valid on the calling samples:
+1. **Effect sizes are inflated.** A group difference itself produces coordination, so EIGER preferentially selects regions where the observed difference happens to be large. `delta_beta`, and any filter on it, are optimistic.
+2. **Filter before BH is invalid.** Filtering on `delta_beta` and then correcting only the filtered regions uses the same evidence twice. On calling samples, `annotate` therefore always computes q-values over the full family before applying `--min-delta`.
+3. **These numbers are not replication.** A replication claim or an effect-size claim needs samples not used for calling.
+
+**Recommended design.**
+- Split at the level of the independent unit: donors, keeping both samples of a donor in the same set. Stratify the split by group.
+- Call on the discovery set. Run `annotate` in two-stage mode, which takes Δβ and direction from the discovery set and tests the validation set.
+- To use all samples, swap the roles and report both splits, as in the benchmark (S1/S2).
+- No test in `annotate` adjusts for confounding of group with batch, purity or cell composition.
+
+**Labels derived from the data.** If the groups were made from the data
+themselves, for example by clustering the samples on EIGER's regions, testing
+those regions between those groups on the same samples is circular: the
+groups were chosen to differ there, so the p-values are invalid, not merely
+optimistic (Gao, Bien & Witten 2022, selective inference after hierarchical
+clustering). Declare such labels with `--labels-source derived`. `annotate`
+then reports effect sizes only, leaves p- and q-values missing and says why,
+unless the run is two-stage with the labels derived on the discovery split.
+`--allow-invalid-inference` restores them, marked `invalid_for_inference`.
+
+**Limitation.** `annotate` describes only regions that were called; a region
+the scan missed cannot be recovered by annotation. In simulation, rare
+subgroups are largely missed in mode adj: for a subgroup of 5 % of samples
+(RS05), recall was 0.00 at n = 20 and at n = 100, against 0.22 (n = 20) and
+0.66 (n = 100) in mode win; for 15 % (RS15) at n = 100, 0.39 (adj) and 0.92
+(win). Use `--mode win` for rare or unlabelled structure. At n = 20 the RS05
+subgroup is a single sample, which `annotate` refuses to test.
+
 ## Python API
 
 ```python

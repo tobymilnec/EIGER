@@ -10,6 +10,9 @@ Writes, into ``--out`` (default ``example_data/`` in the current directory):
     cpgs.tsv     chr / start / end for each row of betas.tsv
     matrix.tsv   the same data as one table: chr, start, end, then samples
     truth.tsv    the planted regions, for checking what was recovered
+    labels.tsv   sample / group for trying ``eiger2 annotate``: ``high`` or
+                 ``low`` by the sign of each sample's score on the genome-wide
+                 axis, which six of the planted regions follow
 
 The data are simulated. Two chromosomes of 5,000 CpGs each are long enough for
 the default profile's distant-lag threshold (at least 3,002 CpGs per
@@ -42,7 +45,7 @@ MISSING_FRACTION = 0.02
 LONG_GAP_FRACTION = 0.03
 
 
-def simulate() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+def simulate() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     rng = np.random.default_rng(SEED)
 
     names: list[str] = []
@@ -94,7 +97,9 @@ def simulate() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     samples = [f"S{i:02d}" for i in range(1, N_SAMPLES + 1)]
     beta_frame = pd.DataFrame(betas, columns=samples)
     locations = pd.DataFrame({"chr": names, "start": start, "end": start + 1})
-    return beta_frame, locations, pd.DataFrame(truth)
+    labels = pd.DataFrame({"sample": samples,
+                           "group": np.where(axis_score > 0, "high", "low")})
+    return beta_frame, locations, pd.DataFrame(truth), labels
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -105,7 +110,7 @@ def main(argv: list[str] | None = None) -> int:
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    betas, locations, truth = simulate()
+    betas, locations, truth, labels = simulate()
     options = {"sep": "\t", "index": False, "na_rep": "NA"}
     betas.to_csv(out / "betas.tsv", float_format="%.4f", **options)
     locations.to_csv(out / "cpgs.tsv", **options)
@@ -113,8 +118,9 @@ def main(argv: list[str] | None = None) -> int:
         out / "matrix.tsv", float_format="%.4f", **options
     )
     truth.to_csv(out / "truth.tsv", **options)
+    labels.to_csv(out / "labels.tsv", **options)
 
-    print(f"wrote {out}/betas.tsv, cpgs.tsv, matrix.tsv, truth.tsv "
+    print(f"wrote {out}/betas.tsv, cpgs.tsv, matrix.tsv, truth.tsv, labels.tsv "
           f"({len(locations):,} CpGs x {betas.shape[1]} samples, "
           f"{len(truth)} planted regions)")
     return 0

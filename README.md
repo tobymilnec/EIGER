@@ -54,6 +54,17 @@ eiger2 call --matrix example_data/matrix.tsv --out results_matrix
 
 Values are methylation proportions in [0, 1]. Missing values are allowed.
 
+To compare groups in the called regions, `eiger2 annotate` adds each region's
+difference in mean methylation, a test and a q-value; with a discovery and a
+validation split it tests replication on held-out samples (see the user
+guide on what is and is not valid on the calling samples):
+
+```sh
+eiger2 annotate --regions results/regions.csv \
+    --betas example_data/betas.tsv --locations example_data/cpgs.tsv \
+    --labels example_data/labels.tsv --contrast high,low --out annotation
+```
+
 For a large matrix, parse it once with `eiger2 convert` and call the `.npy`.
 The results are identical to calling the text files:
 
