@@ -8,7 +8,7 @@
 # did not itself create.  `make` on its own only prints help.
 #
 # Requires GNU make and a POSIX shell; tested with the stock macOS make 3.81
-# and GNU make on Linux.  Use a Python that the package supports (3.10-3.12):
+# and GNU make on Linux.  Use a Python that the package supports (3.11-3.12):
 #
 #     make check PYTHON=python3.12
 

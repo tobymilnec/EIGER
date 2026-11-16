@@ -14,12 +14,12 @@ sample axis from local ones. They do not establish biological origin.
 
 ## Install
 
-EIGER needs Python 3.10 or later. It depends on numpy, pandas and scipy.
+EIGER needs Python 3.11 or later. It depends on numpy, pandas and scipy.
 
 ```sh
-pip install eiger-2.2.0-py3-none-any.whl          # a built wheel
+pip install eiger-2.3.0-py3-none-any.whl          # a built wheel
 pip install .                                        # or from a source checkout
-pip install "./eiger-2.2.0-py3-none-any.whl[legacy]" # adds --mode adj
+pip install "./eiger-2.3.0-py3-none-any.whl[legacy]" # adds --mode adj
 ```
 
 The `legacy` extra adds numba and scikit-learn. Only `--mode adj` (alias
@@ -131,11 +131,27 @@ physical memory fell from 7.2 to 2.1 GB (mode adj) and from 5.4 to 2.2 GB
 (mode win). `--storage-dtype float32` halves the analysed matrix. Progress, with an estimated time remaining, is printed to
 stderr.
 
+## Reproducibility
+
+EIGER 2.3.0 gives the same results as 2.2.0: its primary outputs are
+byte-identical to v2.2.0 run in the same environment (numpy feature release,
+numba, pandas, BLAS library and BLAS thread setting), as
+`tools/compare_runs.py` defines identity. numpy does not guarantee its random
+streams across feature releases, so every run records
+`reproducibility.rng_stream_matches_reference`. The environment of the
+published benchmarks is `constraints/benchmark-2026.txt` (Python 3.11, numpy
+2.4.6, numba 0.67.0, pandas 3.0.6, scipy 1.17.1):
+
+```sh
+pip install -c constraints/benchmark-2026.txt ".[legacy]"
+```
+
 ## Documentation
 
 [docs/USER_GUIDE.md](docs/USER_GUIDE.md) covers input formats, every option,
-all output columns and manifest fields, the method, its assumptions, the
-Python API and migration from earlier versions.
+all output columns and manifest fields, the method, its assumptions,
+`eiger2 annotate`, the Python API and migration from earlier versions.
+[CHANGELOG.md](CHANGELOG.md) lists the changes in each release.
 
 ## Citation and license
 

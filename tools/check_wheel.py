@@ -96,7 +96,7 @@ LEGACY_REQUIREMENTS = ("numba", "scikit-learn")
 # documents the README links to.
 SDIST_REQUIRED = (
     "PKG-INFO", "pyproject.toml", "README.md", "LICENSE", "CITATION.cff",
-    "docs/USER_GUIDE.md", "examples/make_example_data.py",
+    "CHANGELOG.md", "docs/USER_GUIDE.md", "examples/make_example_data.py",
 )
 
 # Modules the default workflow must never import.

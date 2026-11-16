@@ -271,7 +271,8 @@ def test_a_legacy_extra_without_its_dependencies_fails(tmp_path):
 
 SDIST_DOCUMENTS = {
     "PKG-INFO": METADATA, "pyproject.toml": "", "README.md": "",
-    "LICENSE": "MIT\n", "CITATION.cff": "", "docs/USER_GUIDE.md": "",
+    "LICENSE": "MIT\n", "CITATION.cff": "", "CHANGELOG.md": "",
+    "docs/USER_GUIDE.md": "",
     "examples/make_example_data.py": "",
 }
 

@@ -1,23 +1,28 @@
-# Conda environment for EIGER.
+# Conda environment for EIGER: the method-of-record versions of
+# constraints/benchmark-2026.txt (the environment of the published benchmarks;
+# results are byte-identical to v2.2.0 within it).
 #
 #   conda env create -f environment.yml     # or mamba env create -f ...
 #   conda activate eiger
 #   pip install . --no-deps                 # registers the `eiger2` command
 #
-# numba and scikit-learn are needed only by `eiger2 call --legacy`.
+# numba and scikit-learn are needed only by `eiger2 call --mode adj`.
+# conda-forge builds link BLAS differently from the pip wheels the lock file
+# was measured with; for byte-level comparison with the benchmark runs, use
+# `pip install -c constraints/benchmark-2026.txt ".[legacy]"` on Python 3.11.
 name: eiger
 
 channels:
   - conda-forge
 
 dependencies:
-  - python=3.12
-  - numpy=1.26.4
-  - pandas=2.2.2
-  - scipy=1.14.1
-  # --legacy only
-  - numba=0.60.0
-  - scikit-learn=1.5.2
+  - python=3.11
+  - numpy=2.4.6
+  - pandas=3.0.6
+  - scipy=1.17.1
+  # --mode adj only
+  - numba=0.67.0
+  - scikit-learn=1.9.1
   # development
-  - pytest=8.3
+  - pytest=9.1.1
   - pip

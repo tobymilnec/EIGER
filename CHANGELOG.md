@@ -1,0 +1,67 @@
+# Changelog
+
+All notable changes to EIGER. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
+[Semantic Versioning](https://semver.org/).
+
+## [2.3.0]
+
+**Results unchanged.** For the same inputs and options, every primary output
+is byte-identical to v2.2.0 run in the same environment (the same numpy
+feature release, numba, pandas, BLAS library and BLAS thread setting), as
+`tools/compare_runs.py` defines it. This was checked case by case against
+v2.2.0 installed from its tag, in the lock-file environment
+`constraints/benchmark-2026.txt`.
+
+### Added
+
+- `--mode win|adj` names the two callers: `win` (the default; profile
+  `newer`) and `adj` (profile `legacy`). `--legacy` stays as a silent alias of
+  `--mode adj`. Python: `profile_for_mode`, `MODES`, `CallerProfile.mode`.
+- `eiger2 annotate`: per called region, the difference in mean methylation
+  between two groups (unpaired or paired), paired-t, Welch, Wilcoxon,
+  Mann-Whitney or permutation tests, and BH q-values over the full assessable
+  family; a two-stage discovery/validation mode that tests replication on
+  held-out samples; a guard against testing data-derived labels on the same
+  samples; CSV, BED and JSON outputs. It reproduces the CPGEA benchmark's
+  held-out association analysis.
+- `eiger2 convert` parses a text matrix once into `.npy` (float64, float32,
+  or exact uint8 codes with a lookup table), and `eiger2 call --betas X.npy
+  --samples S.tsv` reads it memory-mapped, with identical results.
+- `--coordinate-system 1-based|0-based|unspecified` (metadata only).
+- Manifest: the sample names (`inputs.samples`, `inputs.samples_sha256`),
+  `input.coordinate_system`, `inputs.converted_from`, and the new blocks
+  `mode`, `execution` (threads, BLAS, versions, CPU time), `memory` (peak
+  memory and its method; which memory paths ran) and `reproducibility`
+  (`rng_stream_matches_reference`).
+- `ExecutionConfig` for the Python API: how a run executes, kept out of the
+  scientific configuration. Threads and workers stay at 1 in 2.3.0.
+- `constraints/benchmark-2026.txt`, the method-of-record environment, and
+  `tools/compare_runs.py`, the definition of identical results, with a
+  differential test against v2.2.0 in CI.
+
+### Changed
+
+- Lower peak memory with the same arithmetic: each permutation is produced
+  one chromosome at a time instead of in a second full-size copy of the
+  matrix; the axis annotations compute their loadings in row blocks (after a
+  self-test of the BLAS library) instead of from a centred copy of the whole
+  matrix; mode win centres in place and mode adj streams each chromosome; the
+  per-row finite counts run in blocks. On a 2.3-million-CpG chromosome with
+  100 samples, peak physical memory fell from 7.2 to 2.1 GB (mode adj) and
+  from 5.4 to 2.2 GB (mode win).
+- A missing input file is a one-line error (exit 1), not a traceback.
+- `environment.yml` now pins the lock-file versions (numpy 2.4.6 and so on)
+  instead of numpy 1.26.4.
+
+### Removed
+
+- Python 3.10. EIGER needs Python 3.11 or later.
+
+## [2.2.0]
+
+The permutation-based coordination FDR (`coordination_qvalue`) replaces the
+earlier discovery pipeline; see the user guide's migration section.
+
+[2.3.0]: https://github.com/tobymilnec/EIGER/compare/v2.2.0...v2.3.0
+[2.2.0]: https://github.com/tobymilnec/EIGER/releases/tag/v2.2.0

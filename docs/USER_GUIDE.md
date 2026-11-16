@@ -1,22 +1,39 @@
 # EIGER user guide
 
-This guide covers EIGER 2.2: installation, inputs, `eiger2 call` and its
-options, the output files, how to read the results, the Python API and
-migration from earlier versions. The [README](../README.md) is the short
+This guide covers EIGER 2.3: installation, inputs, `eiger2 call` and its
+options, the output files, how to read the results, `eiger2 annotate`,
+`eiger2 convert`, the Python API and migration from earlier versions. The [README](../README.md) is the short
 version.
 
 ## Installation
 
 ```sh
-pip install eiger-2.2.0-py3-none-any.whl                # default: numpy, pandas, scipy
-pip install "./eiger-2.2.0-py3-none-any.whl[legacy]"    # also numba, scikit-learn
+pip install eiger-2.3.0-py3-none-any.whl                # default: numpy, pandas, scipy
+pip install "./eiger-2.3.0-py3-none-any.whl[legacy]"    # also numba, scikit-learn
 pip install ".[legacy,dev]"                                # from a checkout, with tests
 ```
 
-Python 3.10 or later. The default install is enough for everything except
+Python 3.11 or later. The default install is enough for everything except
 `--mode adj` (alias `--legacy`). Without the extra, `--mode adj` exits with an
 install hint.
 `environment.yml` describes an equivalent conda environment.
+
+**Reproducibility guarantee.** For the same inputs and options, EIGER 2.3.0
+writes primary outputs that are byte-identical to v2.2.0 run in the *same
+environment*: the same numpy feature release (x.y), numba version, pandas
+version, BLAS library and BLAS thread setting. The primary outputs are
+`regions.csv`, `discoveries.csv`, `permutations.csv`,
+`null_region_scores.npz` and the manifest's result blocks; the exact rule is
+`tools/compare_runs.py`, which ignores only run metadata (times, paths,
+versions, and the new `mode`, `execution`, `memory` and `reproducibility`
+blocks). numpy does not guarantee `Generator` streams across feature releases
+(NEP 19), so the guarantee does not extend across them. Each run records
+`reproducibility.rng_stream_matches_reference`, a check of frozen digests of
+every random stream EIGER draws. The exact environment of the published
+benchmarks ships as `constraints/benchmark-2026.txt` (Python 3.11, numpy
+2.4.6, numba 0.67.0, pandas 3.0.6, scipy 1.17.1):
+`pip install -c constraints/benchmark-2026.txt ".[legacy]"`.
+`pyproject.toml` keeps open lower bounds.
 
 ## Inputs
 
@@ -266,6 +283,10 @@ not co-vary. Keep in mind:
   permuted scans produce few regions, many candidates share values near this
   floor. Increasing `--fdr-replicates` resolves small q-values more finely.
   Do not reduce it for reported results.
+* **Screening.** `--fdr-replicates 19` runs 20 instead of 100 scans and is
+  useful to screen parameters or datasets quickly. Its q-values are coarse
+  (none below `1 / (19 · R)`) and noisier; rerun with the default B = 99 for
+  results you report.
 * The threshold, window, minimum length and gap limit were validated at their
   defaults. The options that change them are for exploration.
 

@@ -7,12 +7,14 @@ abstract: >-
   Each candidate region receives a coordination q-value from complete
   within-CpG permutation rescans of the data, and optional descriptive
   annotations of how the region follows genome-wide sample axes. The
-  originally published covariance statistic is available with --legacy.
+  originally published covariance statistic is available as --mode adj
+  (alias --legacy). eiger2 annotate attaches group contrasts to called
+  regions, with a two-stage design for held-out replication.
 type: software
 authors:
   - family-names: Milne-Clark
     given-names: Toby
-version: "2.2.0"
+version: "2.3.0"
 license: MIT
 repository-code: "https://github.com/tobymilnec/EIGER"
 keywords:

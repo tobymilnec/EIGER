@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.11", "3.12"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -48,7 +48,7 @@ jobs:
   # One representative Python version is sufficient here and the matrix above
   # is not duplicated: the artefact is a pure Python `py3-none-any` wheel with
   # no compiled extension and no version-specific packaged content, so the
-  # same file is what 3.10, 3.11 and 3.12 would each install.
+  # same file is what 3.11 and 3.12 would each install.
   # `make wheel-gate` asserts that `py3-none-any` filename, so a wheel that
   # ever became version-specific would fail this job rather than silently
   # reduce its coverage.  Interpreter-level compatibility across all three
