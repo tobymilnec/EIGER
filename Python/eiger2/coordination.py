@@ -77,6 +77,7 @@ from .core import (
     Eiger2Config,
     _chromosome_blocks,
     _lag_null_track,
+    _lag_statistic,
     _null_eligibility,
     _standardise_locations,
     centre_cpgs,
@@ -192,6 +193,28 @@ class CallerProfile:
     min_paired_samples: int = 5
     min_paired_fraction: float = 0.0
     deflate_components: int | None = 0   # 0 == deflation disabled
+    # --- experimental (v3.0 M1 bake-off only; newer kind, chromosome scan).
+    # Not reachable from the CLI and omitted from manifests while at their
+    # defaults (:func:`profile_dict`), so runs that do not set them are
+    # unchanged. Nothing here is a supported option.
+    #: centred running mean over this many adjacent edges of the edge track and,
+    #: identically, of every distant-lag null track (1 = off)
+    experimental_smooth_k: int = 1
+    #: region score: "excess" = sum(statistic - threshold) (the method);
+    #: "covariance" = sum of the pairwise-complete adjacent covariance
+    experimental_score: str = "excess"
+    #: an edge passes only if also its pairwise-complete adjacent covariance
+    #: is >= this floor (None = off)
+    experimental_cov_floor: float | None = None
+
+    def uses_experimental(self) -> bool:
+        return (self.experimental_smooth_k != 1
+                or self.experimental_score != "excess"
+                or self.experimental_cov_floor is not None)
+
+    def needs_covariance_track(self) -> bool:
+        return (self.experimental_score == "covariance"
+                or self.experimental_cov_floor is not None)
 
     def validate(self) -> None:
         if self.kind not in {"newer", "legacy"}:
@@ -225,6 +248,18 @@ class CallerProfile:
                 raise ValueError("min_paired_samples must be at least 2")
         elif not math.isfinite(self.cov_threshold):
             raise ValueError("cov_threshold must be finite")
+        if self.uses_experimental():
+            if self.kind != "newer":
+                raise ValueError("experimental_* fields need the newer kind")
+            k = self.experimental_smooth_k
+            if isinstance(k, bool) or not isinstance(k, int) or k < 1 or k % 2 == 0:
+                raise ValueError("experimental_smooth_k must be a positive odd integer")
+            if self.experimental_score not in {"excess", "covariance"}:
+                raise ValueError("experimental_score must be 'excess' or 'covariance'")
+            if self.experimental_cov_floor is not None and not math.isfinite(
+                self.experimental_cov_floor
+            ):
+                raise ValueError("experimental_cov_floor must be finite or None")
 
     @property
     def mode(self) -> str:
@@ -250,6 +285,46 @@ class CallerProfile:
         return replace(self, name=self.reference_default().name) == (
             self.reference_default()
         )
+
+
+_EXPERIMENTAL_DEFAULTS = {
+    "experimental_smooth_k": 1,
+    "experimental_score": "excess",
+    "experimental_cov_floor": None,
+}
+
+
+def profile_dict(profile: CallerProfile) -> dict:
+    """``asdict(profile)`` without the experimental fields that are at their
+    defaults, so manifests of ordinary runs are unchanged (v3.0 M1)."""
+
+    out = asdict(profile)
+    for key, default in _EXPERIMENTAL_DEFAULTS.items():
+        if key in out and out[key] == default:
+            del out[key]
+    return out
+
+
+def _running_mean(track: np.ndarray, k: int) -> np.ndarray:
+    """Centred running mean over ``k`` consecutive entries (experimental, v3.0 M1).
+
+    NaN-aware: the mean of the finite entries among the ``k``; NaN where fewer
+    than ``(k + 1) // 2`` are finite. At the ends only existing entries count.
+    """
+
+    track = np.asarray(track, dtype=float)
+    if k == 1 or track.size == 0:
+        return track
+    half = k // 2
+    finite = np.isfinite(track)
+    sums = np.concatenate(([0.0], np.cumsum(np.where(finite, track, 0.0))))
+    counts = np.concatenate(([0], np.cumsum(finite)))
+    index = np.arange(track.size)
+    lo = np.clip(index - half, 0, track.size)
+    hi = np.clip(index + half + 1, 0, track.size)
+    total, count = sums[hi] - sums[lo], counts[hi] - counts[lo]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.where(count >= (k + 1) // 2, total / np.maximum(count, 1), np.nan)
 
 
 NEWER = CallerProfile(name="newer", kind="newer")
@@ -356,13 +431,24 @@ def _finish(
     profile: CallerProfile,
     keep_statistic: bool,
     diagnostics: dict,
+    covariance: np.ndarray | None = None,
 ) -> ScanResult:
+    # experimental (v3.0 M1): an extra condition in the passing mask. With
+    # max_gap_edges == 0 `segment` reads `eligible` only in its passing mask.
+    gate = eligible
+    if profile.experimental_cov_floor is not None:
+        gate = eligible & np.isfinite(covariance) & (
+            covariance >= profile.experimental_cov_floor
+        )
     regions = segment(
-        stat, eligible, threshold,
+        stat, gate, threshold,
         min_cpgs=profile.min_cpgs, max_gap_edges=profile.max_gap_edges,
     )
-    areas = region_area(stat, regions, threshold)
-    passing = int(np.sum(np.isfinite(stat) & (stat >= threshold) & eligible))
+    if profile.experimental_score == "covariance":
+        areas = region_area(covariance, regions, 0.0)
+    else:
+        areas = region_area(stat, regions, threshold)
+    passing = int(np.sum(np.isfinite(stat) & (stat >= threshold) & gate))
     return ScanResult(
         regions=regions, areas=np.asarray(areas, float), threshold=float(threshold),
         n_candidate_edges=passing, n_eligible_edges=int(eligible.sum()),
@@ -384,6 +470,9 @@ def scan(
     Identical code path for observed and permuted matrices; the only thing a
     caller may vary between them is ``betas`` (and the internal ``seed``).
     """
+
+    if profile.uses_experimental():
+        raise ValueError("experimental_* profile fields need the chromosome scan")
 
     if profile.kind == "legacy":
         cfg = _legacy_config(profile)
@@ -517,6 +606,10 @@ def scan_by_chromosome(
         pad = max(cfg.window, 2)
 
         stat = np.full(n_cpg - 1, np.nan)
+        smooth_k = profile.experimental_smooth_k
+        covariance = (np.full(n_cpg - 1, np.nan)
+                      if profile.needs_covariance_track() else None)
+        cov_cfg = replace(cfg, statistic="covariance")
         pooled: list[list[np.ndarray]] = [[] for _ in lags]
         offered = 0
         for name, start, end in all_blocks:
@@ -529,13 +622,21 @@ def scan_by_chromosome(
             else:
                 residuals = centre_cpgs(provider(lo, hi))
             padded_stat = edge_statistic(residuals, cfg)
-            stat[start:end - 1] = padded_stat[start - lo:end - 1 - lo]
+            stat[start:end - 1] = _running_mean(
+                padded_stat[start - lo:end - 1 - lo], smooth_k
+            )
             del padded_stat
+            if covariance is not None:
+                covariance[start:end - 1] = _lag_statistic(
+                    residuals, 1, cov_cfg
+                )[start - lo:end - 1 - lo]
             if feasibility[name]["feasible"]:
                 core = residuals[start - lo:end - lo]
                 obs_elig_c = eligible[start:max(end - 1, start)]
                 for rep, lag_map in enumerate(lags):
-                    piece = _lag_null_track(core, lag_map[name], cfg)
+                    piece = _running_mean(
+                        _lag_null_track(core, lag_map[name], cfg), smooth_k
+                    )
                     if not piece.size:
                         continue
                     piece_elig = _null_eligibility(
@@ -570,6 +671,9 @@ def scan_by_chromosome(
     else:  # pragma: no cover - validated upstream
         raise ValueError(profile.kind)
 
+    if profile.kind == "newer":
+        return _finish(stat, eligible, threshold, profile, keep_statistic,
+                       diagnostics, covariance=covariance)
     return _finish(stat, eligible, threshold, profile, keep_statistic, diagnostics)
 
 
@@ -974,10 +1078,12 @@ class RegionFdrConfig:
             raise ValueError(f"axis_mode must be one of {AXIS_MODES}")
         if not 0.0 < self.axis_target_fdr < 1.0:
             raise ValueError("axis_target_fdr must lie in (0, 1)")
+        if self.profile.uses_experimental() and self.scan_mode != "chromosome":
+            raise ValueError("experimental_* profile fields need scan_mode 'chromosome'")
 
     def to_dict(self) -> dict:
         out = asdict(self)
-        out["profile"] = asdict(self.profile)
+        out["profile"] = profile_dict(self.profile)
         return out
 
 
@@ -1452,7 +1558,7 @@ def _call_coordinated_regions(
                            "including the scan threshold",
             "automatic_deflation": False,
         },
-        "profile": asdict(profile),
+        "profile": profile_dict(profile),
         "profile_is_reference_default": profile.is_reference_default(),
         "reference_profile": REFERENCE_PROFILE_NAMES[profile.kind],
         # v2.3.0: derived from profile.kind; outside identity (compare_runs).
