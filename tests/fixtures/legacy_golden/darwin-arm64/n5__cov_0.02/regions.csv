@@ -1,0 +1,2 @@
+region_id,chr,start,end,n_cpg,cpg_index_start,cpg_index_end,caller,region_score,statistic_mean,scan_threshold,coordination_qvalue,coordination_selected,axis_status,axis_n_axes,axis_n_samples_tested,axis_index,axis_effect,axis_effect_se,axis_effect_lower,axis_effect_upper,axis_pvalue,axis_qvalue,axis_supported
+EIGER1_chr2_12479_12845,chr2,12479,12845,6,3337,3342,legacy,0.033140223625,0.026628044725,0.02,0.3333333333333333,False,no_axes,0,5,NA,NA,NA,NA,NA,NA,NA,NA

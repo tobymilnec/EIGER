@@ -1,0 +1,5 @@
+region_id,chr,start,end,n_cpg,cpg_index_start,cpg_index_end,caller,region_score,statistic_mean,scan_threshold,coordination_qvalue,coordination_selected,axis_status,axis_n_axes,axis_n_samples_tested,axis_index,axis_effect,axis_effect_se,axis_effect_lower,axis_effect_upper,axis_pvalue,axis_qvalue,axis_supported
+EIGER1_chr1_292708_293286,chr1,292708,293286,9,2609,2617,legacy,0.032312513125000004,0.014039064140625002,0.01,0.08333333333333333,False,no_axes,0,5,NA,NA,NA,NA,NA,NA,NA,NA
+EIGER1_chr2_12181_12845,chr2,12181,12845,10,3333,3342,legacy,0.10004931546875,0.021116590607638888,0.01,0.08333333333333333,False,no_axes,0,5,NA,NA,NA,NA,NA,NA,NA,NA
+EIGER1_chr2_49356_49562,chr2,49356,49562,5,3655,3659,legacy,0.013712634062499996,0.013428158515624998,0.01,0.08333333333333333,False,no_axes,0,5,NA,NA,NA,NA,NA,NA,NA,NA
+EIGER1_chr2_53268_53627,chr2,53268,53627,6,3700,3705,legacy,0.07199554875,0.024399109750000002,0.01,0.08333333333333333,False,no_axes,0,5,NA,NA,NA,NA,NA,NA,NA,NA

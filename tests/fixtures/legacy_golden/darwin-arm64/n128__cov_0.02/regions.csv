@@ -1,0 +1,1 @@
+region_id,chr,start,end,n_cpg,cpg_index_start,cpg_index_end,caller,region_score,statistic_mean,scan_threshold,coordination_qvalue,coordination_selected,axis_status,axis_n_axes,axis_n_samples_tested,axis_index,axis_effect,axis_effect_se,axis_effect_lower,axis_effect_upper,axis_pvalue,axis_qvalue,axis_supported

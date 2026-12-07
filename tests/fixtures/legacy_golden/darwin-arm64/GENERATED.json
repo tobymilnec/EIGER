@@ -1,0 +1,51 @@
+{
+ "reference": {
+  "eiger": "2.2.0",
+  "numpy": "2.4.6",
+  "python": "3.11.16",
+  "interpreter": "/Users/tobymilne-clark/Documents/Code/eiger-envs-p1/ref220/bin/python"
+ },
+ "platform": "darwin-arm64",
+ "fdr_replicates": 3,
+ "variants": {
+  "legacy": [
+   "--legacy"
+  ],
+  "mode_adj": [
+   "--legacy"
+  ],
+  "no_impute": [
+   "--legacy",
+   "--no-impute"
+  ],
+  "cov_0.02": [
+   "--legacy",
+   "--cov-threshold",
+   "0.02"
+  ],
+  "mask_fixed": [
+   "--legacy",
+   "--mask-mode",
+   "mask-fixed"
+  ]
+ },
+ "datasets": [
+  "base",
+  "full",
+  "n5",
+  "n8",
+  "n9",
+  "n9_full",
+  "n128",
+  "n129",
+  "special",
+  "geom3",
+  "geom3_unsorted",
+  "base2dp",
+  "axis1",
+  "axis2",
+  "axis1_n12",
+  "noise"
+ ],
+ "frozen": "never regenerate; see tools/legacy_golden.py"
+}

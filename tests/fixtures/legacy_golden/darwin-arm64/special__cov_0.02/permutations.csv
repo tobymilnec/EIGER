@@ -1,0 +1,4 @@
+replicate,internal_seed,scan_threshold,n_candidate_edges,n_regions,null_values
+1,2,0.02,0,0,NA
+2,3,0.02,0,0,NA
+3,4,0.02,0,0,NA
