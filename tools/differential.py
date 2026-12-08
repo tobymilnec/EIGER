@@ -3,7 +3,8 @@
 
     python tools/differential.py --reference-python REF/bin/python \\
         [--candidate-python python] [--work DIR] [--blas-threads 1,unset] \\
-        [--cases PATTERN ...] [--jobs N] [--fail-on-skip]
+        [--cases PATTERN ...] [--jobs N] [--fail-on-skip] \\
+        [--candidate-extra-args "--fast-paths require" --check-fast-paths]
 
 Runs every case of ``tools/differential_cases.py`` through ``eiger2 call``
 twice -- once with the reference interpreter (EIGER v2.2.0 installed from its
@@ -19,6 +20,13 @@ identity is defined within one environment only. Each pair of runs uses the
 same clean environment: ``LANG=C``, ``PYTHONHASHSEED=0`` and, per
 ``--blas-threads``, either every BLAS/OpenMP/numba thread variable set to 1
 or none of them set.
+
+``--candidate-extra-args`` appends options to every candidate run (the
+reference never sees them), e.g. ``--fast-paths require`` for the compiled
+kernels (P1 M1). ``--check-fast-paths`` then also requires, from each
+candidate manifest, that every kernel the case's mode needs passed its
+self-test and was actually called; a case that is identical but ran the
+numpy code is reported as ``NOT_FAST``, a failure (P1 fail-safe 1).
 
 Reference setup (once), from the repository root::
 
@@ -45,6 +53,28 @@ sys.path.insert(0, str(HERE))
 
 import compare_runs  # noqa: E402
 import differential_cases as cases_module  # noqa: E402
+
+#: Kernels each mode's scan needs (eiger2.fastpath.MODE_KERNELS, by mode name).
+FAST_KERNELS = {"win": ("centre", "pair_statistic"), "adj": ("legacy_covariance",)}
+
+
+def fast_path_problems(manifest: dict) -> list[str]:
+    """Why this candidate run did not use every kernel its mode needs."""
+
+    record = (manifest.get("reproducibility") or {}).get("fast_paths") or {}
+    kernels = record.get("kernels") or {}
+    mode = manifest.get("mode")
+    if mode not in FAST_KERNELS:
+        return [f"manifest mode {mode!r} unknown"]
+    problems = []
+    for name in FAST_KERNELS[mode]:
+        entry = kernels.get(name)
+        if entry is None:
+            problems.append(f"{name}: not in the manifest")
+        elif not (entry.get("selftest") == "passed" and entry.get("used")
+                  and entry.get("calls", 0) > 0):
+            problems.append(f"{name}: {entry}")
+    return problems
 
 THREAD_VARIABLES = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
                     "VECLIB_MAXIMUM_THREADS", "NUMBA_NUM_THREADS")
@@ -181,12 +211,14 @@ def run_case(case, blas: str, options, data_dir: Path, runs_dir: Path,
               "cwd": runs_dir, "blocks": case.forced_blocks()}
     ref = run_eiger(options.reference_python, inputs + list(case.args),
                     base / "reference", pythonpath=None, **common)
-    cand = run_eiger(options.candidate_python, cand_inputs + list(case.cand_args()),
+    extra = options.candidate_extra_args.split() if options.candidate_extra_args else []
+    cand = run_eiger(options.candidate_python,
+                     cand_inputs + list(case.cand_args()) + extra,
                      base / "candidate", pythonpath=options.candidate_pythonpath,
                      **common)
     record["seconds"] = round(ref["seconds"] + cand["seconds"], 2)
     record["reference_args"] = list(case.args)
-    record["candidate_args"] = list(case.cand_args())
+    record["candidate_args"] = list(case.cand_args()) + extra
     if ref["exit"] != 0 or cand["exit"] != 0:
         record.update(outcome="ERROR" if ref["exit"] == cand["exit"] else "DIFFERENT",
                       detail=f"exit codes: reference {ref['exit']}, candidate "
@@ -207,6 +239,14 @@ def run_case(case, blas: str, options, data_dir: Path, runs_dir: Path,
         record["outcome"] = "INVALID"
     else:
         record["outcome"] = "IDENTICAL" if not differences else "DIFFERENT"
+    if options.check_fast_paths:
+        manifest = json.loads((base / "candidate" / "run_manifest.json").read_text())
+        record["fast_paths"] = (manifest.get("reproducibility") or {}).get(
+            "fast_paths")
+        problems = fast_path_problems(manifest)
+        if problems and record["outcome"] == "IDENTICAL":
+            record["outcome"] = "NOT_FAST"
+        differences = [*differences, *(f"fast path: {p}" for p in problems)]
     record["differences"] = differences
     return record
 
@@ -240,6 +280,12 @@ def main(argv: list[str] | None = None) -> int:
                         help="cases run concurrently (default 1)")
     parser.add_argument("--fail-on-skip", action="store_true",
                         help="a skipped case fails the run")
+    parser.add_argument("--candidate-extra-args", default="",
+                        help="options appended to every candidate run, e.g. "
+                             "'--fast-paths require'")
+    parser.add_argument("--check-fast-paths", action="store_true",
+                        help="fail a case whose candidate did not run every "
+                             "compiled kernel its mode needs")
     parser.add_argument("--allow-environment-mismatch", action="store_true",
                         help="do not require identical dependency versions")
     options = parser.parse_args(argv)

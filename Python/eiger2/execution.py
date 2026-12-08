@@ -8,14 +8,18 @@ and is serialised whole into the manifest's ``resolved_configuration``
 (review finding V3-06). They are recorded in the manifest's ``execution``
 block instead, which lies outside the identity comparison.
 
-In EIGER 2.3.0 every run is serial and runs the v2.2.0 numpy code:
-``threads`` and ``workers`` must be 1 and ``fast_paths`` must be ``"off"``.
+``fast_paths`` (2.3.1, P3) selects the compiled numba kernels of
+:mod:`eiger2.fastpath`, which produce the same bits as the v2.2.0 numpy
+code: ``"auto"`` (default; use them when numba is installed and their
+self-test passes, otherwise the numpy code), ``"off"`` (always the numpy
+code) or ``"require"`` (stop if a kernel cannot be used).
 ``low_memory`` (default on) runs the same arithmetic in less memory: the
 permutation is produced chromosome by chromosome instead of into a second
 copy of the matrix, and the axis step and the scans work in row blocks
 (P1, P2, P6). ``low_memory=False`` restores v2.2.0's memory use.
-Threads, workers and the numba fast paths are planned for 2.3.1; asking for
-them now is an error rather than a silent no-op.
+Every run is still serial: ``threads`` and ``workers`` must be 1 until they
+arrive later in 2.3.1; asking for more is an error rather than a silent
+no-op.
 """
 
 from __future__ import annotations
@@ -27,7 +31,7 @@ import numpy as np
 
 __all__ = ["ExecutionConfig", "FAST_PATH_MODES"]
 
-#: Every fast-path mode the interface will accept (V3-04). 2.3.0 runs ``off``.
+#: Every fast-path mode (V3-04); the default is ``auto``.
 FAST_PATH_MODES = ("off", "auto", "require")
 
 #: The release that brings threads, workers and fast paths.
@@ -46,8 +50,8 @@ class ExecutionConfig:
 
     ``threads``     threads inside one scan. Must be 1 in 2.3.0.
     ``workers``     worker processes for the permutation scans. Must be 1.
-    ``fast_paths``  ``"off"`` (the v2.2.0 numpy code). ``"auto"`` and
-                    ``"require"`` belong to the numba fast paths of 2.3.1.
+    ``fast_paths``  ``"auto"`` (default), ``"off"`` (the v2.2.0 numpy
+                    code) or ``"require"``; see :mod:`eiger2.fastpath`.
     ``temp_dir``    directory for temporary files, or ``None``. Recorded
                     only: no 2.3.0 code path writes temporary files.
     ``low_memory``  ``True`` (default): lazy per-chromosome permutation,
@@ -58,7 +62,7 @@ class ExecutionConfig:
 
     threads: int = 1
     workers: int = 1
-    fast_paths: str = "off"
+    fast_paths: str = "auto"
     temp_dir: str | os.PathLike | None = None
     low_memory: bool = True
 
@@ -79,12 +83,6 @@ class ExecutionConfig:
             raise ValueError(
                 f"fast_paths must be one of {FAST_PATH_MODES}; got "
                 f"{self.fast_paths!r}"
-            )
-        if self.fast_paths != "off":
-            raise ValueError(
-                f"fast_paths={self.fast_paths!r} is not available yet: the "
-                f"numba fast paths are available in {_LATER}. EIGER 2.3.0 "
-                "runs the v2.2.0 numpy code (fast_paths='off')."
             )
         if not isinstance(self.low_memory, (bool, np.bool_)):
             raise ValueError(f"low_memory must be True or False; got "

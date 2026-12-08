@@ -70,6 +70,9 @@ class Dataset:
     #: shift by strength x a per-sample score. A small fraction gives an axis
     #: the axis annotations keep; a large one, a diffuse nuisance component.
     axes: tuple[tuple[float, float], ...] = ()
+    #: fraction of rows given a high missing rate (50 to 95 %), drawn from a
+    #: separate generator so that datasets without it are unchanged (P1 M1)
+    high_missing_rows: float = 0.0
 
 
 #: Three pseudo-chromosomes; chr3 (7 rows) is shorter than 2 * pad = 8.
@@ -109,6 +112,17 @@ DATASETS: dict[str, Dataset] = {
     # either mode.
     "noise": Dataset(seed=2360, n_blocks=0, noise_sd=0.01,
                      missing_fraction=0.02),
+    # P1 M1 (compiled kernels): the PERF section 7 cases not yet covered.
+    # n = 6 and 7 complete the n < 8 branch of numpy's pairwise sum; n = 517
+    # is ICGC-sized (a split sum); rows with 50 to 95 % missing; and short
+    # contigs on which no null lag is feasible.
+    "n6": Dataset(seed=2306, n_samples=6),
+    "n7": Dataset(seed=2307, n_samples=7),
+    "n517": Dataset(seed=2317, n_samples=517),
+    "hi_missing": Dataset(seed=2390, high_missing_rows=0.2),
+    "contigs": Dataset(seed=2391, chromosomes=(
+        ("chr1", 3_300), ("chr2", 600), ("chrM", 2), ("chrUn_a", 3),
+        ("chrUn_b", 40), ("chrUn_c", 250))),
 }
 
 
@@ -148,6 +162,14 @@ def simulate(spec: Dataset) -> tuple[pd.DataFrame, pd.DataFrame]:
     betas = np.clip(betas, 0.0, 1.0)
     if spec.missing_fraction:
         betas[rng.random(betas.shape) < spec.missing_fraction] = np.nan
+    if spec.high_missing_rows:
+        extra = np.random.default_rng([spec.seed, 1])
+        rows = np.flatnonzero(extra.random(n_cpg) < spec.high_missing_rows)
+        rates = extra.uniform(0.5, 0.95, size=rows.size)
+        gaps = extra.random((rows.size, spec.n_samples)) < rates[:, None]
+        block = betas[rows]
+        block[gaps] = np.nan
+        betas[rows] = block
     betas = np.round(betas, spec.decimals)
 
     if spec.special_rows:
@@ -411,6 +433,41 @@ CASES: list[Case] = [
          **SMALL, group="memory"),
     Case("win_lowmem_npy", "geom3", B, convert=(), requires=NPY, chunk_rows=1_000,
          **SMALL, group="memory"),
+    # -- P1 M1, compiled kernels: the PERF section 7 list not covered above
+    *_both("n6", "n6", group="kernels"),
+    *_both("n7", "n7", group="kernels"),
+    *_both("n517", "n517", group="kernels"),
+    *_both("n517_float32", "n517", ("--storage-dtype", "float32"),
+           group="kernels"),
+    *_both("hi_missing", "hi_missing", group="kernels"),
+    # min_sample_fraction 0.5 leaves chr1 2,690 rows, under the 3,002 the
+    # default 1,000-row null lag needs; mode win uses a 500-row lag so that
+    # the case reaches the comparison (it failed on both sides otherwise).
+    Case("win_hi_missing_min_sample_fraction", "hi_missing",
+         B + ("--min-sample-fraction", "0.5", "--null-min-lag", "500"),
+         group="kernels", expect_status="ok"),
+    Case("adj_hi_missing_min_sample_fraction", "hi_missing",
+         B + ADJ + ("--min-sample-fraction", "0.5"), group="kernels",
+         expect_status="ok"),
+    *_both("hi_missing_lowmem", "hi_missing", chunk_rows=1_000, **SMALL,
+           group="kernels"),
+    *_both("contigs", "contigs", group="kernels"),
+    *_both("contigs_lowmem", "contigs", chunk_rows=1_000, **SMALL,
+           group="kernels"),
+    Case("win_window2", "base", B + ("--window", "2"), group="kernels"),
+    Case("win_window6", "base", B + ("--window", "6", "--null-min-lag", "500"),
+         group="kernels"),
+    Case("win_covariance_window6", "base",
+         B + ("--statistic", "covariance", "--window", "6",
+              "--null-min-lag", "500"), group="kernels"),
+    *_both("scan_whole", "base", ("--scan-mode", "whole"), group="kernels"),
+    *_both("scan_whole_geom3_mask_fixed", "geom3",
+           ("--scan-mode", "whole", "--mask-mode", "mask-fixed"),
+           chunk_rows=1_000, group="kernels"),
+    Case("win_scan_whole_window1", "base",
+         B + ("--scan-mode", "whole", "--window", "1"), group="kernels"),
+    *_both("special_rows_discovery_only", "special", ("--discovery-only",),
+           group="kernels", expect_status="discovery_only"),
     # per-row finite counts in blocks of 7 rows (V3-09)
     *_both("finite_blocks7_geom3", "geom3", finite_block_rows=7,
            chunk_rows=1_000, group="input"),

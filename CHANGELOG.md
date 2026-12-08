@@ -4,6 +4,24 @@ All notable changes to EIGER. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased] (2.3.1, in progress)
+
+**Results unchanged**, as for 2.3.0: byte-identical to v2.2.0 in the same
+environment, with the compiled kernels on or off.
+
+### Added
+
+- Compiled fast paths (numba, `pip install "eiger[fast]"`): centring, the
+  pair statistic of mode `win` with per-row moments cached within a scan, and
+  the fused imputation and covariance of mode `adj`. Each kernel repeats the
+  numpy code's floating-point operations in the same order (numpy's pairwise
+  summation is replayed exactly) and is self-tested against it, bit for bit,
+  the first time a run needs it. `eiger2 call --fast-paths auto|off|require`
+  (default `auto`: use the kernels when numba is installed and the self-test
+  passes, else the numpy code); `eiger2 selftest [--require]`. The manifest
+  records, per kernel, its self-test status, whether it was used and how
+  often it was called (`reproducibility.fast_paths`).
+
 ## [2.3.0]
 
 **Results unchanged.** For the same inputs and options, every primary output

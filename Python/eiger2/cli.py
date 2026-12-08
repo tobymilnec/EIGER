@@ -123,6 +123,8 @@ from .coordination import (
     profile_for_mode,
     samples_sha256,
 )
+from .execution import ExecutionConfig
+from .fastpath import FastPathUnavailable
 
 # --------------------------------------------------------------------------
 # input
@@ -628,9 +630,11 @@ def command_call(args: argparse.Namespace) -> int:
         run = call_coordinated_regions(
             matrix, locations, sample_names=samples, config=config, progress=say,
             coordinate_system=getattr(args, "coordinate_system", "unspecified"),
+            execution=ExecutionConfig(fast_paths=getattr(args, "fast_paths",
+                                                         "auto")),
         )
     except (CandidateThresholdError, PermutationScanError, ValueError,
-            ImportError) as exc:
+            ImportError, FastPathUnavailable) as exc:
         print(f"[eiger2] error: {exc}", file=sys.stderr)
         return 1
     elapsed = time.perf_counter() - started
@@ -1295,6 +1299,14 @@ def build_parser() -> argparse.ArgumentParser:
                           "to null_region_scores.npz")
     run.add_argument("--quiet", action="store_true",
                      help="no progress messages on stderr")
+    run.add_argument("--fast-paths", dest="fast_paths",
+                     choices=["auto", "off", "require"], default="auto",
+                     help="compiled numba kernels, bit-identical to the numpy "
+                          "code: 'auto' (default) uses them when numba is "
+                          "installed and their self-test passes, else the "
+                          "numpy code; 'off' always the numpy code; 'require' "
+                          "stops if a kernel cannot be used. Results are the "
+                          "same in every mode.")
 
     retired = call.add_argument_group("retired options (rejected with a reason)")
     for option in RETIRED_OPTIONS:
@@ -1444,7 +1456,43 @@ def build_parser() -> argparse.ArgumentParser:
                          help="compare every candidate, not only selected rows")
     compare.add_argument("--out", required=True, help="output directory")
     compare.set_defaults(func=command_compare)
+
+    check = sub.add_parser(
+        "selftest",
+        help="check this installation: the random streams and the compiled "
+             "fast paths",
+        description="Compare numpy's random streams with the reference digests "
+                    "and run the fast-path self-test (each compiled kernel "
+                    "against the numpy code, bit for bit, over a fixed table "
+                    "of shapes). Prints a JSON report.",
+    )
+    check.add_argument("--require", action="store_true",
+                       help="exit 1 unless the random streams match and every "
+                            "fast path passed")
+    check.add_argument("--cached", action="store_true",
+                       help="reuse a cached self-test verdict for this "
+                            "installation and CPU instead of re-running it")
+    check.set_defaults(func=command_selftest)
     return parser
+
+
+def command_selftest(args: argparse.Namespace) -> int:
+    from . import fastpath
+    from .runinfo import rng_stream_check
+
+    streams = rng_stream_check()
+    report = {"eiger": __version__, "numpy": np.__version__,
+              "random_streams": streams,
+              "fast_paths": fastpath.selftest(use_cache=args.cached)}
+    print(json.dumps(report, indent=2, sort_keys=True, default=str))
+    kernels = report["fast_paths"]["kernels"]
+    passed = all(v["status"] == "passed" for v in kernels.values())
+    ok = bool(streams.get("rng_stream_matches_reference")) and passed
+    print(f"[eiger2] selftest: random streams "
+          f"{'match' if streams.get('rng_stream_matches_reference') else 'DIFFER'}; "
+          + ", ".join(f"{k} {v['status']}" for k, v in kernels.items()),
+          file=sys.stderr)
+    return 0 if ok or not args.require else 1
 
 
 #: Characters that word processors and some terminals substitute for "--".

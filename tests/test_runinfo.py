@@ -58,7 +58,8 @@ def test_rng_stream_check_agrees_with_the_digests():
     assert block["rng_stream_reference"].startswith("numpy 2.4.6")
     assert block["numpy"] == np.__version__
     assert block["fast_paths"] == {}
-    assert "no fast paths" in block["fast_paths_note"]
+    record = {"mode": "off", "kernels": {}}
+    assert runinfo.reproducibility_block(record)["fast_paths"] is record
 
 
 def test_rng_stream_check_reports_a_changed_stream(monkeypatch):
@@ -86,7 +87,7 @@ def test_execution_block_records_knobs_versions_and_blas(monkeypatch):
     monkeypatch.setenv("OMP_NUM_THREADS", "3")
     block = runinfo.execution_block(ExecutionConfig(), cpu_seconds=1.5)
     assert block["threads"] == 1 and block["workers"] == 1
-    assert block["fast_paths"] == "off" and block["temp_dir"] is None
+    assert block["fast_paths"] == "auto" and block["temp_dir"] is None
     assert block["cpu_seconds"] == 1.5
     versions = block["versions"]
     assert versions["numpy"] == np.__version__

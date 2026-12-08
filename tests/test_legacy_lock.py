@@ -12,6 +12,9 @@ golden datasets only and must match ``INPUTS.sha256``; if they do not, the
 failure says "fixture inputs changed (not legacy drift)" and the identity test
 does not run.
 
+Every comparison runs twice, with ``--fast-paths off`` (the numpy code) and
+``--fast-paths require`` (the compiled kernels, P1 M1), as fail-safe 10 asks.
+
 The golden files are FROZEN: nobody regenerates them to make this test pass.
 A failure is a stop for the author, whatever the cause.
 
@@ -73,9 +76,13 @@ def test_fixture_inputs_match_inputs_sha256(golden_inputs):
     assert not problems, INPUTS_CHANGED + "\n" + "\n".join(problems)
 
 
-@pytest.fixture(scope="module")
-def candidate_runs(golden_inputs):
-    """Run every golden case with the checkout once (in parallel).
+#: ``--fast-paths`` modes every comparison runs under (fail-safe 10).
+FAST_PATHS = ("off", "require")
+
+
+@pytest.fixture(scope="module", params=FAST_PATHS)
+def candidate_runs(golden_inputs, request):
+    """Run every golden case with the checkout once per fast-path mode (in parallel).
 
     Yields ``(None, problems)`` and runs nothing when the regenerated inputs differ from
     INPUTS.sha256: then the comparison would be meaningless.
@@ -84,7 +91,8 @@ def candidate_runs(golden_inputs):
     if problems:
         yield None, problems
         return
-    runs = tmp / "runs"
+    fast = request.param
+    runs = tmp / f"runs-fast-{fast}"
     runs.mkdir()
     pythonpath = str(ROOT / "Python")
 
@@ -94,14 +102,14 @@ def candidate_runs(golden_inputs):
             sys.executable,
             data,
             d,
-            lg.VARIANTS[v][1],
+            (*lg.VARIANTS[v][1], "--fast-paths", fast),
             runs / f"{d}__{v}",
             pythonpath,
         )
 
     with cf.ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as ex:
         codes = dict(ex.map(job, lg.golden_cases(GOLDEN)))
-    yield (runs, codes), []
+    yield (runs, codes, fast), []
 
 
 def test_golden_set_is_intact():
@@ -129,9 +137,10 @@ def test_legacy_identical_to_v220_golden(candidate_runs):
     result, problems = candidate_runs
     if problems:
         pytest.fail(INPUTS_CHANGED + "\n" + "\n".join(problems))
-    runs, codes = result
+    runs, codes, fast = result
     expected = json.loads((GOLDEN / "exit_codes.json").read_text())
     diffs = []
+    ran = 0
     for d, v in lg.golden_cases(GOLDEN):
         name = f"{d}__{v}"
         if codes[name] != expected[name]:
@@ -145,7 +154,17 @@ def test_legacy_identical_to_v220_golden(candidate_runs):
                 )
             elif g.exists() and g.read_bytes() != c.read_bytes():
                 diffs.append(f"{name}/{f}: bytes differ")
-    assert not diffs, "LEGACY DRIFT (stop for the author):\n" + "\n".join(diffs)
+        manifest = runs / name / "run_manifest.json"
+        if codes[name] == 0 and manifest.exists():
+            kernel = json.loads(manifest.read_text())["reproducibility"][
+                "fast_paths"]["kernels"]["legacy_covariance"]
+            if kernel["used"] is not (fast == "require"):
+                diffs.append(f"{name}: legacy kernel used={kernel['used']} under "
+                             f"--fast-paths {fast}")
+            ran += 1
+    assert not diffs, (f"LEGACY DRIFT, --fast-paths {fast} (stop for the author):\n"
+                       + "\n".join(diffs))
+    assert ran > 0
 
 
 def test_legacy_and_mode_adj_parse_identically_without_notes():
@@ -231,8 +250,9 @@ CHR21_VARIANTS = {
     reason="set EIGER_LEGACY_CHR21 and EIGER_CPGEA_DRIVER "
     "(and generate the chr21 sums at M0)",
 )
+@pytest.mark.parametrize("fast", FAST_PATHS)
 @pytest.mark.parametrize("variant", list(CHR21_VARIANTS))
-def test_legacy_chr21_identical_to_v220_golden(variant, tmp_path):
+def test_legacy_chr21_identical_to_v220_golden(variant, fast, tmp_path):
     sums = dict(
         reversed(line.split("  ", 1))
         for line in CHR21_SUMS.read_text().splitlines()
@@ -254,6 +274,8 @@ def test_legacy_chr21_identical_to_v220_golden(variant, tmp_path):
         str(out),
         *CHR21_BASE,
         *CHR21_VARIANTS[variant],
+        "--fast-paths",
+        fast,
     ]
     r = subprocess.run(
         cmd, capture_output=True, text=True, env=lg.clean_env(str(ROOT / "Python"))
@@ -261,5 +283,9 @@ def test_legacy_chr21_identical_to_v220_golden(variant, tmp_path):
     assert r.returncode == 0, r.stderr[-2000:]
     for f in lg.FILES:
         assert _sha(out / f) == sums[f"{variant}/{f}"], (
-            f"LEGACY DRIFT chr21 {variant}/{f} (stop for the author)"
+            f"LEGACY DRIFT chr21 {variant}/{f} fast-paths {fast} "
+            "(stop for the author)"
         )
+    kernel = json.loads((out / "run_manifest.json").read_text())[
+        "reproducibility"]["fast_paths"]["kernels"]["legacy_covariance"]
+    assert kernel["used"] is (fast == "require"), kernel

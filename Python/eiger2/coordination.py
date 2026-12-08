@@ -90,6 +90,7 @@ from .core import (
     segment,
 )
 from .execution import ExecutionConfig
+from .fastpath import FastPaths, FastResiduals, legacy_statistic
 from .runinfo import MemoryMonitor, execution_block, reproducibility_block
 
 __all__ = [
@@ -378,27 +379,41 @@ def scan(
     *,
     seed: int = 1,
     keep_statistic: bool = False,
+    fast: FastPaths | None = None,
 ) -> ScanResult:
     """One complete scan of a whole matrix (reference ``vfdr.callers.scan``).
 
     Identical code path for observed and permuted matrices; the only thing a
     caller may vary between them is ``betas`` (and the internal ``seed``).
+    ``fast`` (:class:`~eiger2.fastpath.FastPaths`) selects the compiled
+    kernels, which give the same bits; ``None`` runs the numpy code.
     """
 
+    kernels = fast.for_kind(profile.kind) if fast is not None else None
     if profile.kind == "legacy":
         cfg = _legacy_config(profile)
-        work = (
-            _mean_impute(betas) if profile.impute_row_means
-            else np.asarray(betas, float)
-        )
-        stat = np.asarray(
-            _legacy_processing().covariance_blocks(work, pairwise=False), float
-        )
+        if kernels is not None:
+            _legacy_processing()   # same ImportError without the [legacy] extra
+            stat = legacy_statistic(np.asarray(betas, float),
+                                    profile.impute_row_means, kernels, fast)
+        else:
+            work = (
+                _mean_impute(betas) if profile.impute_row_means
+                else np.asarray(betas, float)
+            )
+            stat = np.asarray(
+                _legacy_processing().covariance_blocks(work, pairwise=False),
+                float,
+            )
         threshold: float = float(profile.cov_threshold)
         diagnostics: dict[str, Any] = {"threshold_source": "fixed_constant"}
     elif profile.kind == "newer":
         cfg = eiger2_config(profile, seed=seed)
-        residuals = centre_cpgs(np.asarray(betas, float))
+        if kernels is not None:
+            residuals = FastResiduals.centre(np.asarray(betas, float), kernels,
+                                             fast)
+        else:
+            residuals = centre_cpgs(np.asarray(betas, float))
         stat = edge_statistic(residuals, cfg)
         try:
             threshold, diag = null_threshold(residuals, cfg, locations)
@@ -451,6 +466,7 @@ def scan_by_chromosome(
     seed: int = 1,
     keep_statistic: bool = False,
     low_memory: bool = False,
+    fast: FastPaths | None = None,
 ) -> ScanResult:
     """The same scan, one chromosome at a time (reference ``scan_streamed``).
 
@@ -478,11 +494,15 @@ def scan_by_chromosome(
     never holds a whole chromosome. Rows are requested in increasing order,
     never more than :func:`scan_lookback` rows behind the furthest row
     already requested, so a :class:`LazyPermutedRows` provider can serve it.
+
+    ``fast`` selects the compiled kernels (:mod:`eiger2.fastpath`): the same
+    rows are requested in the same order and the same bits come out.
     """
 
     n_cpg = len(locations)
     chrom = locations["chr"].to_numpy()
     all_blocks = _chromosome_blocks(chrom)
+    kernels = fast.for_kind(profile.kind) if fast is not None else None
 
     if profile.kind == "legacy":
         cfg = _legacy_config(profile)
@@ -492,14 +512,18 @@ def scan_by_chromosome(
         for _name, start, end in all_blocks:
             if low_memory:
                 _legacy_streamed(provider, start, end, stat, processing,
-                                 profile.impute_row_means)
+                                 profile.impute_row_means, kernels, fast)
                 continue
             work = provider(start, end)
-            if profile.impute_row_means:
-                work = _mean_impute(work)
-            piece = np.asarray(
-                processing.covariance_blocks(work, pairwise=False), float
-            )
+            if kernels is not None:
+                piece = legacy_statistic(work, profile.impute_row_means,
+                                         kernels, fast)
+            else:
+                if profile.impute_row_means:
+                    work = _mean_impute(work)
+                piece = np.asarray(
+                    processing.covariance_blocks(work, pairwise=False), float
+                )
             stat[start:end - 1] = piece[:end - 1 - start]
             del work, piece
         threshold = float(profile.cov_threshold)
@@ -525,7 +549,15 @@ def scan_by_chromosome(
                 residuals = provider(lo, hi)
                 if not getattr(provider, "private_rows", False):
                     residuals = np.array(residuals, dtype=float, copy=True)
-                centre_cpgs_in_place(residuals)
+                if kernels is not None:
+                    residuals = FastResiduals.centre(
+                        np.ascontiguousarray(residuals), kernels, fast,
+                        in_place=True,
+                    )
+                else:
+                    centre_cpgs_in_place(residuals)
+            elif kernels is not None:
+                residuals = FastResiduals.centre(provider(lo, hi), kernels, fast)
             else:
                 residuals = centre_cpgs(provider(lo, hi))
             padded_stat = edge_statistic(residuals, cfg)
@@ -573,11 +605,13 @@ def scan_by_chromosome(
     return _finish(stat, eligible, threshold, profile, keep_statistic, diagnostics)
 
 
-def _legacy_streamed(provider, start, end, stat, processing, impute) -> None:
+def _legacy_streamed(provider, start, end, stat, processing, impute,
+                     kernels=None, fast=None) -> None:
     """The adj statistic of rows ``start:end`` in chunks (P6), into ``stat``.
 
     Edge j is the covariance of rows j and j + 1 after row-local imputation,
-    so a chunk of rows ``s:e + 1`` gives edges ``s:e`` exactly.
+    so a chunk of rows ``s:e + 1`` gives edges ``s:e`` exactly. With
+    ``kernels`` the fused compiled kernel computes each chunk.
     """
 
     if end - start < 2:
@@ -589,10 +623,13 @@ def _legacy_streamed(provider, start, end, stat, processing, impute) -> None:
     for s in range(start, end - 1, step):
         e = min(s + step, end - 1)
         work = provider(s, e + 1)
-        if impute:
-            work = _mean_impute(work)
-        piece = np.asarray(processing.covariance_blocks(work, pairwise=False),
-                           float)
+        if kernels is not None:
+            piece = legacy_statistic(work, impute, kernels, fast)
+        else:
+            if impute:
+                work = _mean_impute(work)
+            piece = np.asarray(processing.covariance_blocks(work, pairwise=False),
+                               float)
         stat[s:e] = piece[: e - s]
         del work, piece
 
@@ -1212,18 +1249,19 @@ def call_coordinated_regions(
     execution.validate()
     cpu_started = time.process_time()
     paths: dict[str, Any] = {}
+    fast = FastPaths(execution.fast_paths)
     with MemoryMonitor() as memory:
         run = _call_coordinated_regions(
             betas, locations, sample_names=sample_names, config=config,
             progress=progress, coordinate_system=coordinate_system,
-            low_memory=bool(execution.low_memory), paths=paths,
+            low_memory=bool(execution.low_memory), paths=paths, fast=fast,
         )
     # v2.3.0 blocks, outside identity (compare_runs): how the run executed.
     run.manifest["execution"] = execution_block(
         execution, cpu_seconds=time.process_time() - cpu_started
     )
     run.manifest["memory"] = {**memory.report(), "paths": paths}
-    run.manifest["reproducibility"] = reproducibility_block()
+    run.manifest["reproducibility"] = reproducibility_block(fast.report())
     return run
 
 
@@ -1237,6 +1275,7 @@ def _call_coordinated_regions(
     coordinate_system: str,
     low_memory: bool = False,
     paths: dict | None = None,
+    fast: FastPaths | None = None,
 ) -> RegionFdrRun:
     """The body of :func:`call_coordinated_regions` (the v2.2.0 code path).
 
@@ -1273,10 +1312,10 @@ def _call_coordinated_regions(
         if config.scan_mode == "chromosome":
             return scan_by_chromosome(
                 provider(source), frame, profile, seed=seed,
-                keep_statistic=keep_statistic, low_memory=low_memory,
+                keep_statistic=keep_statistic, low_memory=low_memory, fast=fast,
             )
         return scan(np.asarray(source, dtype=float), frame, profile, seed=seed,
-                    keep_statistic=keep_statistic)
+                    keep_statistic=keep_statistic, fast=fast)
 
     say(f"observed scan: {n_cpg:,} CpGs x {n_samples} samples, profile "
         f"{profile.name}")
@@ -1350,7 +1389,7 @@ def _call_coordinated_regions(
                     )
                     result = scan_by_chromosome(rows, frame, profile,
                                                 seed=internal_seed,
-                                                low_memory=True)
+                                                low_memory=True, fast=fast)
                     rows.finish()
                 else:
                     permute_rows_into(

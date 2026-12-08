@@ -24,6 +24,8 @@ from dataclasses import asdict, dataclass
 import numpy as np
 import pandas as pd
 
+from .fastpath import FastResiduals
+
 __all__ = [
     "CANONICAL_CHROMOSOMES",
     "CentredRows",
@@ -769,6 +771,11 @@ def _lag_statistic(
 ) -> np.ndarray:
     """Statistic between CpG ``i`` and CpG ``i + lag`` for every valid ``i``."""
 
+    if isinstance(residuals, FastResiduals):   # compiled, bit-identical (P3)
+        return residuals.lag_statistic(
+            lag, config.statistic, config.min_paired_samples,
+            config.min_paired_fraction,
+        )
     n_rows = residuals.shape[0]
     n_pairs = max(n_rows - lag, 0)
     out = np.full(n_pairs, np.nan, dtype=float)
@@ -826,7 +833,8 @@ def edge_statistic(
 ) -> np.ndarray:
     """Co-variation statistic for every adjacent CpG edge."""
 
-    residuals = np.asarray(residuals, dtype=float)
+    if not isinstance(residuals, FastResiduals):
+        residuals = np.asarray(residuals, dtype=float)
     if residuals.shape[0] < 2:
         return np.empty(0, dtype=float)
     lags = [

@@ -38,7 +38,7 @@ cases = _load("differential_cases")
 def test_case_list_covers_the_lean_identity_list():
     groups = {c.group for c in cases.CASES}
     assert groups == {"modes", "statistics", "data", "geometry", "fdr", "axis",
-                      "input", "memory"}
+                      "input", "memory", "kernels"}
     names = {c.name for c in cases.CASES}
     for required in ("win_default", "adj_legacy", "adj_mode_adj", "win_mode_win",
                      "adj_no_impute", "win_window1", "win_covariance",
@@ -53,6 +53,23 @@ def test_case_list_covers_the_lean_identity_list():
     assert {5, 8, 9, 128, 129} <= sample_counts
     missing = {cases.DATASETS[c.dataset].missing_fraction for c in cases.CASES}
     assert {0.0, 0.10} <= missing
+
+
+def test_case_list_covers_the_m1_kernel_list():
+    """P1 design spec M1: the PERF section 7 cases, in both modes where both apply."""
+    names = {c.name for c in cases.CASES}
+    for required in ("special_rows", "hi_missing", "hi_missing_min_sample_fraction",
+                     "geom3_unsorted_chunk1000", "n5", "n6", "n7", "n517",
+                     "contigs", "discovery_only", "lowmem_axis2_experimental",
+                     "scan_whole"):
+        for mode in ("win", "adj"):
+            assert f"{mode}_{required}" in names, f"{mode}_{required}"
+    for required in ("win_covariance", "win_window1", "win_window2",
+                     "win_window6"):
+        assert required in names
+    sample_counts = {cases.DATASETS[c.dataset].n_samples for c in cases.CASES}
+    assert {5, 6, 7, 517} <= sample_counts
+    assert any(cases.DATASETS[c.dataset].high_missing_rows for c in cases.CASES)
 
 
 def test_mode_cases_map_to_the_v220_options():

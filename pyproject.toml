@@ -32,6 +32,9 @@ dependencies = [
 # `eiger2 call --legacy` runs the original covariance code
 # (Python/functions/processing.py), which imports numba and scikit-learn.
 legacy = ["numba>=0.57", "scikit-learn>=1.1"]
+# Compiled kernels for `eiger2 call --fast-paths` (bit-identical to the numpy
+# code; each is self-tested before use). The default install runs numpy only.
+fast = ["numba>=0.57"]
 dev = ["pytest>=7.0", "ruff", "build>=1.0"]
 
 [project.urls]

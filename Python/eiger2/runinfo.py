@@ -121,16 +121,18 @@ def rng_stream_check() -> dict[str, Any]:
     }
 
 
-def reproducibility_block() -> dict[str, Any]:
-    """The manifest's ``reproducibility`` block."""
+def reproducibility_block(fast_paths: dict[str, Any] | None = None) -> dict[str, Any]:
+    """The manifest's ``reproducibility`` block.
+
+    ``fast_paths`` is :meth:`eiger2.fastpath.FastPaths.report`: the mode,
+    and per kernel whether it was used (and why not), its self-test status
+    and how many times it was called.
+    """
 
     return {
         **rng_stream_check(),
         "numpy": np.__version__,
-        # name -> {"used": bool, "reason": str} once fast paths exist (2.3.1).
-        "fast_paths": {},
-        "fast_paths_note": "this version has no fast paths; every computation "
-                           "runs the v2.2.0 numpy code",
+        "fast_paths": fast_paths if fast_paths is not None else {},
     }
 
 

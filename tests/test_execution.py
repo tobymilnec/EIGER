@@ -1,8 +1,9 @@
 """``ExecutionConfig``: execution knobs kept out of the science (V3-06).
 
-In 2.3.0 threads and workers are fixed at 1 and the fast paths are off; any
-other value is refused with a pointer to 2.3.1. An ``ExecutionConfig`` never
-changes a result and never enters ``resolved_configuration`` or ``settings``.
+Threads and workers are still fixed at 1; any other value is refused with a
+pointer to 2.3.1. The fast paths (P3, 2.3.1) default to ``auto`` and accept
+``off`` and ``require``. An ``ExecutionConfig`` never changes a result and
+never enters ``resolved_configuration`` or ``settings``.
 """
 
 from __future__ import annotations
@@ -24,11 +25,11 @@ from eiger2.coordination import call_coordinated_regions  # noqa: E402
 from eiger2.execution import FAST_PATH_MODES  # noqa: E402
 
 
-def test_default_is_serial_numpy():
+def test_default_is_serial_with_auto_fast_paths():
     execution = ExecutionConfig()
     execution.validate()
     assert execution.to_dict() == {
-        "threads": 1, "workers": 1, "fast_paths": "off", "temp_dir": None,
+        "threads": 1, "workers": 1, "fast_paths": "auto", "temp_dir": None,
         "low_memory": True,
     }
     assert FAST_PATH_MODES == ("off", "auto", "require")
@@ -53,10 +54,10 @@ def test_numpy_integer_one_is_accepted():
     assert ExecutionConfig(threads=np.int64(1)).to_dict()["threads"] == 1
 
 
-@pytest.mark.parametrize("mode", ["auto", "require"])
-def test_fast_paths_other_than_off_are_deferred_to_2_3_1(mode):
-    with pytest.raises(ValueError, match=r"available in 2\.3\.1"):
-        ExecutionConfig(fast_paths=mode).validate()
+@pytest.mark.parametrize("mode", ["auto", "off", "require"])
+def test_every_fast_path_mode_is_accepted(mode):
+    ExecutionConfig(fast_paths=mode).validate()
+    assert ExecutionConfig(fast_paths=mode).to_dict()["fast_paths"] == mode
 
 
 def test_unknown_fast_path_mode_is_rejected():
@@ -103,17 +104,19 @@ def test_execution_is_optional_and_recorded(data):
     run = call_coordinated_regions(betas, locations, config=_config())
     assert run.manifest["execution"]["threads"] == 1
     assert run.manifest["execution"]["workers"] == 1
-    assert run.manifest["execution"]["fast_paths"] == "off"
+    assert run.manifest["execution"]["fast_paths"] == "auto"
     for block in ("resolved_configuration", "settings"):
         assert "threads" not in run.manifest.get(block, {})
 
 
-def test_explicit_default_execution_changes_nothing(data):
+@pytest.mark.parametrize("fast_paths", ["off", "auto"])
+def test_explicit_execution_changes_nothing(data, fast_paths):
+    """The default (fast paths ``auto``) and the numpy code give the same run."""
     betas, locations = data
     plain = call_coordinated_regions(betas, locations, config=_config())
     explicit = call_coordinated_regions(
         betas, locations, config=_config(),
-        execution=ExecutionConfig(threads=1, workers=1, fast_paths="off"),
+        execution=ExecutionConfig(threads=1, workers=1, fast_paths=fast_paths),
     )
     assert plain.regions.equals(explicit.regions)
     assert plain.permutations.equals(explicit.permutations)
