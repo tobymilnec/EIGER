@@ -35,6 +35,11 @@ import numpy as np
 
 _JIT = {"fastmath": False, "cache": True, "nogil": True,
         "error_model": "numpy"}
+#: The summation helpers are inlined into their callers at numba-IR level
+#: (``inline="always"``). This changes the call structure only, not one
+#: floating-point operation, and made the pair kernel about twice as fast
+#: (P1 M1 report): LLVM did not inline them on its own.
+_JIT_INLINE = {**_JIT, "inline": "always"}
 
 #: numpy's PW_BLOCKSIZE: rows longer than this are split in two.
 PW_BLOCKSIZE = 128
@@ -45,7 +50,7 @@ PW_BLOCKSIZE = 128
 # --------------------------------------------------------------------------
 
 
-@nb.njit(**_JIT)
+@nb.njit(**_JIT_INLINE)
 def _leaf_sum(a, lo, n):
     """numpy ``pairwise_sum`` of ``a[lo:lo + n]`` for ``n <= 128``."""
 
@@ -82,7 +87,7 @@ def _leaf_sum(a, lo, n):
     return res
 
 
-@nb.njit(**_JIT)
+@nb.njit(**_JIT_INLINE)
 def _leaf_dot(a, b, lo, n):
     """numpy ``pairwise_sum`` of the products ``a[k] * b[k]``, ``k`` in
     ``lo:lo + n``, ``n <= 128``. Each product is rounded before it is added,
@@ -122,17 +127,9 @@ def _leaf_dot(a, b, lo, n):
 
 
 @nb.njit(**_JIT)
-def pw_sum(a, plan_lo, plan_n, plan_ops, stack):
-    """``a.sum()`` as numpy computes it for one contiguous row.
+def _tree_sum(a, plan_lo, plan_n, plan_ops, stack):
+    """Replay the split plan of a row longer than 128 (see :func:`pw_sum`)."""
 
-    ``plan_ops`` is the split tree in postfix order: ``k >= 0`` pushes the
-    leaf sum of ``a[plan_lo[k]:plan_lo[k] + plan_n[k]]``; ``-1`` replaces the
-    top two entries by their sum (left + right). ``stack`` is scratch space
-    of at least ``len(plan_ops)`` entries.
-    """
-
-    if plan_ops.shape[0] == 1:
-        return 0.0 + _leaf_sum(a, plan_lo[0], plan_n[0])
     top = 0
     for op in plan_ops:
         if op >= 0:
@@ -141,15 +138,13 @@ def pw_sum(a, plan_lo, plan_n, plan_ops, stack):
         else:
             stack[top - 2] = stack[top - 2] + stack[top - 1]
             top -= 1
-    return 0.0 + stack[0]
+    return stack[0]
 
 
 @nb.njit(**_JIT)
-def pw_dot(a, b, plan_lo, plan_n, plan_ops, stack):
-    """``(a * b).sum()`` as numpy computes it for one contiguous row."""
+def _tree_dot(a, b, plan_lo, plan_n, plan_ops, stack):
+    """:func:`_tree_sum` for the products ``a[k] * b[k]``."""
 
-    if plan_ops.shape[0] == 1:
-        return 0.0 + _leaf_dot(a, b, plan_lo[0], plan_n[0])
     top = 0
     for op in plan_ops:
         if op >= 0:
@@ -158,7 +153,32 @@ def pw_dot(a, b, plan_lo, plan_n, plan_ops, stack):
         else:
             stack[top - 2] = stack[top - 2] + stack[top - 1]
             top -= 1
-    return 0.0 + stack[0]
+    return stack[0]
+
+
+@nb.njit(**_JIT_INLINE)
+def pw_sum(a, plan_lo, plan_n, plan_ops, stack):
+    """``a.sum()`` as numpy computes it for one contiguous row.
+
+    ``plan_ops`` is the split tree in postfix order: ``k >= 0`` pushes the
+    leaf sum of ``a[plan_lo[k]:plan_lo[k] + plan_n[k]]``; ``-1`` replaces the
+    top two entries by their sum (left + right). ``stack`` is scratch space
+    of at least ``len(plan_ops)`` entries. A row of at most 128 elements is
+    one leaf, summed directly.
+    """
+
+    if plan_ops.shape[0] == 1:
+        return 0.0 + _leaf_sum(a, plan_lo[0], plan_n[0])
+    return 0.0 + _tree_sum(a, plan_lo, plan_n, plan_ops, stack)
+
+
+@nb.njit(**_JIT_INLINE)
+def pw_dot(a, b, plan_lo, plan_n, plan_ops, stack):
+    """``(a * b).sum()`` as numpy computes it for one contiguous row."""
+
+    if plan_ops.shape[0] == 1:
+        return 0.0 + _leaf_dot(a, b, plan_lo[0], plan_n[0])
+    return 0.0 + _tree_dot(a, b, plan_lo, plan_n, plan_ops, stack)
 
 
 # --------------------------------------------------------------------------

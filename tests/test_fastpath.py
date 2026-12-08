@@ -61,6 +61,7 @@ def _recursive_pairwise(n: int, start: int = 0, out=None):
 # --------------------------------------------------------------------------
 
 
+@needs_numba
 def test_kernel_source_has_no_fastmath_recursion_or_prange():
     source = KERNEL_SOURCE.read_text()
     tree = ast.parse(source)
@@ -69,6 +70,12 @@ def test_kernel_source_has_no_fastmath_recursion_or_prange():
     options = ast.literal_eval(jit.value)
     assert options["fastmath"] is False and options["cache"] is True
     assert "prange" not in source and "parallel" not in options
+    from eiger2 import _kernels
+
+    assert {**options, "inline": "always"} == _kernels._JIT_INLINE
+    decorators = {ast.unparse(d) for node in tree.body
+                  if isinstance(node, ast.FunctionDef) for d in node.decorator_list}
+    assert decorators == {"nb.njit(**_JIT)", "nb.njit(**_JIT_INLINE)"}
     for node in tree.body:
         if isinstance(node, ast.FunctionDef):
             called = {c.func.id for c in ast.walk(node)
