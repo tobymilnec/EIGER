@@ -91,6 +91,9 @@ RETIRED_MODULES = (
 # carry the legacy ones.
 FORBIDDEN_REQUIREMENTS = ("diptest",)
 LEGACY_REQUIREMENTS = ("numba", "scikit-learn")
+# Optional extras other than ``legacy`` that may declare one of the legacy
+# requirements: ``fast`` (the compiled kernels of 2.3.1) needs numba only.
+OTHER_EXTRAS = {"numba": ("fast",)}
 
 # Build inputs the sdist must carry to rebuild the wheel on its own, and the
 # documents the README links to.
@@ -186,7 +189,7 @@ def check_contents(args: argparse.Namespace) -> int:
     print(f"[wheel] runtime modules present: {len(REQUIRED_MODULES)}; "
           "no retired module")
     print("[wheel] requirements: no diptest; numba and scikit-learn only "
-          "under the legacy extra")
+          "under the legacy extra (numba also under fast)")
     print(f"[wheel] licence: {license_names[0]}")
     print("[wheel] entry point: eiger2 = eiger2.cli:main")
     return 0
@@ -221,12 +224,14 @@ def _requirement_problem(metadata: str) -> str | None:
     for requirement in requirements:
         if name(requirement) in FORBIDDEN_REQUIREMENTS:
             return f"forbidden dependency declared: {requirement!r}"
-        if name(requirement) in LEGACY_REQUIREMENTS and (
-            'extra == "legacy"' not in requirement
-            and "extra == 'legacy'" not in requirement
+        allowed = ("legacy",) + OTHER_EXTRAS.get(name(requirement), ())
+        if name(requirement) in LEGACY_REQUIREMENTS and not any(
+            f'extra == "{extra}"' in requirement
+            or f"extra == '{extra}'" in requirement for extra in allowed
         ):
-            return (f"{requirement!r} is a default dependency; it belongs "
-                    "under the legacy extra")
+            return (f"{requirement!r} is a default dependency or in another "
+                    "extra; it belongs under the legacy extra"
+                    + (" (or fast)" if len(allowed) > 1 else ""))
     legacy = {
         name(r) for r in requirements
         if 'extra == "legacy"' in r or "extra == 'legacy'" in r

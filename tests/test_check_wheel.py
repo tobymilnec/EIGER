@@ -249,6 +249,8 @@ def test_a_missing_runtime_module_fails(tmp_path):
     [
         ("Requires-Dist: diptest>=0.9\n", "forbidden dependency"),
         ("Requires-Dist: numba>=0.57\n", "legacy extra"),
+        ('Requires-Dist: numba>=0.57; extra == "dev"\n', "legacy extra"),
+        ('Requires-Dist: scikit-learn>=1.1; extra == "fast"\n', "legacy extra"),
     ],
 )
 def test_an_unwanted_default_dependency_fails(tmp_path, line, message):
@@ -257,6 +259,14 @@ def test_an_unwanted_default_dependency_fails(tmp_path, line, message):
     result = run_contents(write_wheel(tmp_path, entries))
     assert result.returncode == 1
     assert message in result.stderr
+
+
+def test_numba_under_the_fast_extra_passes(tmp_path):
+    entries = dict(GOOD_ENTRIES)
+    entries[f"{METADATA_DIR}/METADATA"] = (
+        METADATA + 'Requires-Dist: numba>=0.57; extra == "fast"\n')
+    result = run_contents(write_wheel(tmp_path, entries))
+    assert result.returncode == 0, result.stderr
 
 
 def test_a_legacy_extra_without_its_dependencies_fails(tmp_path):
