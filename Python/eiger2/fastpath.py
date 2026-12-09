@@ -91,6 +91,36 @@ class FastPathUnavailable(RuntimeError):
     """``fast_paths="require"`` and a kernel cannot be used."""
 
 
+#: Held while a threaded (``parallel=True``) kernel runs. numba's
+#: ``workqueue`` threading layer (the only one on macOS without TBB or
+#: OpenMP) aborts the process if two Python threads launch parallel kernels
+#: at once, so a second concurrent caller gets an error instead (review M2,
+#: nit N3). EIGER itself calls kernels from one thread only: the permutation
+#: pipe's producer thread draws, it never computes.
+_THREADED_KERNEL_LOCK = threading.Lock()
+
+
+class _OneThreadedCaller:
+    def __enter__(self):
+        if not _THREADED_KERNEL_LOCK.acquire(blocking=False):
+            raise RuntimeError(
+                "two Python threads called EIGER's threaded kernels at once; "
+                "numba's workqueue threading layer does not allow this. Run "
+                "concurrent EIGER calls in separate processes, or with "
+                "threads=1."
+            )
+        return self
+
+    def __exit__(self, *_exc):
+        _THREADED_KERNEL_LOCK.release()
+
+
+def threaded_kernel_section() -> _OneThreadedCaller:
+    """Context manager around one threaded kernel call (see the lock)."""
+
+    return _OneThreadedCaller()
+
+
 # --------------------------------------------------------------------------
 # numpy's pairwise-summation split, as a plan the kernels replay iteratively
 # --------------------------------------------------------------------------
@@ -318,11 +348,12 @@ def _selftest_kernels(kernels, legacy_reference) -> dict[str, dict[str, Any]]:
                              f"n={n} {statistic} lag={lag} required={required}: "
                              f"{why}")
                     threaded = np.full(n_pairs, np.nan)
-                    kernels.pair_statistic_threaded(
-                        residuals, full, s1, s2, 0, lag, n_pairs,
-                        statistic == "correlation", required, threaded, *plan,
-                        SELFTEST_CHUNK_PAIRS,
-                    )
+                    with threaded_kernel_section():
+                        kernels.pair_statistic_threaded(
+                            residuals, full, s1, s2, 0, lag, n_pairs,
+                            statistic == "correlation", required, threaded,
+                            *plan, SELFTEST_CHUNK_PAIRS,
+                        )
                     ok, why = _same(threaded, expected)
                     if not ok:
                         fail("pair_statistic",
@@ -346,9 +377,10 @@ def _selftest_kernels(kernels, legacy_reference) -> dict[str, dict[str, Any]]:
                         fail("legacy_covariance",
                              f"n={n} impute={impute}: {why}")
                     threaded = np.empty(n_rows - 1)
-                    kernels.legacy_covariance_threaded(
-                        x, threaded, impute, *plan, SELFTEST_CHUNK_PAIRS,
-                    )
+                    with threaded_kernel_section():
+                        kernels.legacy_covariance_threaded(
+                            x, threaded, impute, *plan, SELFTEST_CHUNK_PAIRS,
+                        )
                     ok, why = _same(threaded, expected)
                     if not ok:
                         fail("legacy_covariance",
@@ -730,11 +762,12 @@ class FastResiduals:
             required = max(int(min_paired_samples),
                            int(np.ceil(min_paired_fraction * n_cols)))
             if self.fast.use_threads("pair_statistic"):
-                self.kernels.pair_statistic_threaded(
-                    self.values, self.full, self.s1, self.s2, 0, int(lag),
-                    n_pairs, statistic == "correlation", required, out,
-                    *pairwise_plan(n_cols), THREAD_CHUNK_PAIRS,
-                )
+                with threaded_kernel_section():
+                    self.kernels.pair_statistic_threaded(
+                        self.values, self.full, self.s1, self.s2, 0, int(lag),
+                        n_pairs, statistic == "correlation", required, out,
+                        *pairwise_plan(n_cols), THREAD_CHUNK_PAIRS,
+                    )
             else:
                 self.kernels.pair_statistic(
                     self.values, self.full, self.s1, self.s2, 0, int(lag),
@@ -753,10 +786,11 @@ def legacy_statistic(matrix: np.ndarray, impute: bool, kernels,
     out = np.empty(max(matrix.shape[0] - 1, 0), dtype=np.float64)
     if matrix.shape[0] >= 2:
         if fast.use_threads("legacy_covariance"):
-            kernels.legacy_covariance_threaded(
-                matrix, out, bool(impute), *pairwise_plan(matrix.shape[1]),
-                THREAD_CHUNK_PAIRS,
-            )
+            with threaded_kernel_section():
+                kernels.legacy_covariance_threaded(
+                    matrix, out, bool(impute), *pairwise_plan(matrix.shape[1]),
+                    THREAD_CHUNK_PAIRS,
+                )
         else:
             kernels.legacy_covariance(matrix, out, bool(impute),
                                       *pairwise_plan(matrix.shape[1]))

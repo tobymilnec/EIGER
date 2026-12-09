@@ -30,6 +30,27 @@ environment, with the compiled kernels on or off.
   errors otherwise, never a silent fallback. The manifest records the
   threads requested, numba's pool and threading layer, and how many kernel
   calls ran threaded (`reproducibility.fast_paths.threads`).
+- Permutation pipeline (default on; `--no-pipeline` turns it off): a second
+  thread draws the next permutation's rows, in v2.2.0's order and with
+  v2.2.0's generator calls, while the current one is scanned. numpy's
+  shuffle releases the GIL, so the serial shuffle (the floor of an identical
+  run) is hidden behind the scan; about one extra chromosome of rows is held.
+- `eiger2 call --workers N|auto` (`ExecutionConfig.workers`): the
+  permutation scans run in N worker processes (`spawn`), which share the
+  analysed matrix as a read-only memory map (the input `.npy` itself, or a
+  temporary copy in `--temp-dir`, deleted at the end). The parent records
+  the generator state at the start of every permutation and advances it
+  with the same draws; each worker rebuilds its permutation from that
+  state, runs the serial scan code and must end at the next recorded state.
+  Results are combined in permutation order, so they are the same for every
+  N. `--threads auto` / `--workers auto` take their counts from the CPUs the
+  run may use (`SLURM_CPUS_PER_TASK` in a Slurm job) and, for workers, a
+  memory budget of min(48 GiB, 90 % of the tightest cgroup limit from the
+  process's cgroup up to the root, which is where Slurm puts the job's limit,
+  75 % of RAM) minus 6 GiB. Python scripts that use workers need an
+  `if __name__ == "__main__":` guard. The manifest records the counts, how
+  they were chosen, and a digest of the recorded generator states
+  (`execution.resolved`).
 
 ### Changed
 
@@ -42,6 +63,10 @@ environment, with the compiled kernels on or off.
 - The kernel self-test (now version 2) also covers the threaded kernels,
   and its cached verdict is keyed by the numpy reference code as well as by
   the kernel code.
+- Two Python threads entering the threaded kernels at once is an error
+  instead of a process abort (numba's `workqueue` layer).
+- `segment` refuses a fractional `max_gap_edges` (no caller passes one).
+- `__version__` is `2.3.1.dev0`.
 
 ## [2.3.0]
 

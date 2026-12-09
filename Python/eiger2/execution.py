@@ -20,8 +20,19 @@ copy of the matrix, and the axis step and the scans work in row blocks
 ``threads`` (2.3.1, P4) shares the CpG pairs of the compiled pair kernels
 among that many numba threads; the bits do not depend on it. It needs the
 compiled kernels, so ``threads > 1`` with ``fast_paths="off"`` is an error
-rather than a silent no-op. ``workers`` must still be 1 until worker
-processes arrive later in 2.3.1.
+rather than a silent no-op.
+``workers`` (2.3.1, P5) runs the permutation scans in that many ``spawn``
+worker processes sharing the matrix as a read-only memory map; the results
+are combined in permutation order and do not depend on it. Each worker
+uses ``threads`` threads. ``pipeline`` (2.3.1, P-pipe, default on) draws the
+next permutation's rows on a second thread while the current one is
+scanned. ``"auto"`` for ``threads`` or ``workers`` takes the counts from the
+CPUs this process may use (``SLURM_CPUS_PER_TASK`` inside a Slurm job) and,
+for workers, from the memory budget (:mod:`eiger2.parallel`).
+
+A script that asks for ``workers > 1`` through the Python API must start
+from an ``if __name__ == "__main__":`` guard: workers are started with
+``spawn``, which imports the script's main module again.
 """
 
 from __future__ import annotations
@@ -31,13 +42,13 @@ from dataclasses import dataclass
 
 import numpy as np
 
-__all__ = ["ExecutionConfig", "FAST_PATH_MODES"]
+__all__ = ["AUTO", "ExecutionConfig", "FAST_PATH_MODES"]
 
 #: Every fast-path mode (V3-04); the default is ``auto``.
 FAST_PATH_MODES = ("off", "auto", "require")
 
-#: The release that brings threads, workers and fast paths.
-_LATER = "2.3.1"
+#: ``threads`` / ``workers`` value that asks EIGER to choose the count.
+AUTO = "auto"
 
 
 def _is_int(value) -> bool:
@@ -50,52 +61,58 @@ def _is_int(value) -> bool:
 class ExecutionConfig:
     """Execution settings of one run; none of them changes a result.
 
-    ``threads``     numba threads inside one scan (the pair kernels only).
-                    More than 1 needs ``fast_paths`` ``auto`` or ``require``.
-    ``workers``     worker processes for the permutation scans. Must be 1.
+    ``threads``     numba threads inside one scan (the pair kernels only),
+                    or ``"auto"``. More than 1 needs ``fast_paths`` ``auto``
+                    or ``require``.
+    ``workers``     worker processes for the permutation scans, or
+                    ``"auto"`` (from the CPUs and the memory budget).
     ``fast_paths``  ``"auto"`` (default), ``"off"`` (the v2.2.0 numpy
                     code) or ``"require"``; see :mod:`eiger2.fastpath`.
-    ``temp_dir``    directory for temporary files, or ``None``. Recorded
-                    only: no 2.3.0 code path writes temporary files.
+    ``temp_dir``    directory for temporary files, or ``None`` (the system
+                    temporary directory). Only worker runs write one: a copy
+                    of the analysed matrix when it is not already a
+                    memory-mapped ``.npy`` file, deleted at the end.
     ``low_memory``  ``True`` (default): lazy per-chromosome permutation,
                     blocked axis loadings, in-place centring and a streamed
                     adj scan. ``False``: v2.2.0's whole-matrix buffers. The
                     results are identical either way.
+    ``pipeline``    ``True`` (default): with ``low_memory``, draw the next
+                    permutation's rows on a second thread while the current
+                    one is scanned (P-pipe). Same results either way.
     """
 
-    threads: int = 1
-    workers: int = 1
+    threads: int | str = 1
+    workers: int | str = 1
     fast_paths: str = "auto"
     temp_dir: str | os.PathLike | None = None
     low_memory: bool = True
+    pipeline: bool = True
 
     def validate(self) -> None:
         for name in ("threads", "workers"):
             value = getattr(self, name)
+            if value == AUTO and isinstance(value, str):
+                continue
             if not _is_int(value):
-                raise ValueError(f"{name} must be an integer; got {value!r}")
+                raise ValueError(f"{name} must be an integer or 'auto'; got "
+                                 f"{value!r}")
             if value < 1:
                 raise ValueError(f"{name} must be at least 1; got {value}")
-        if self.workers != 1:
-            raise ValueError(
-                f"workers={self.workers} is not available yet: worker "
-                f"processes arrive later in {_LATER}; use threads instead "
-                "(workers=1)."
-            )
         if self.fast_paths not in FAST_PATH_MODES:
             raise ValueError(
                 f"fast_paths must be one of {FAST_PATH_MODES}; got "
                 f"{self.fast_paths!r}"
             )
-        if self.threads > 1 and self.fast_paths == "off":
+        if _is_int(self.threads) and self.threads > 1 and self.fast_paths == "off":
             raise ValueError(
                 f"threads={self.threads} needs the compiled kernels: the "
                 "numpy code (fast_paths='off') runs on one thread. Use "
                 "fast_paths='auto' or 'require', or threads=1."
             )
-        if not isinstance(self.low_memory, (bool, np.bool_)):
-            raise ValueError(f"low_memory must be True or False; got "
-                             f"{self.low_memory!r}")
+        for name in ("low_memory", "pipeline"):
+            value = getattr(self, name)
+            if not isinstance(value, (bool, np.bool_)):
+                raise ValueError(f"{name} must be True or False; got {value!r}")
         if self.temp_dir is not None and not isinstance(
             self.temp_dir, (str, os.PathLike)
         ):
@@ -104,10 +121,14 @@ class ExecutionConfig:
             )
 
     def to_dict(self) -> dict:
+        def count(value):
+            return value if isinstance(value, str) else int(value)
+
         return {
-            "threads": int(self.threads),
-            "workers": int(self.workers),
+            "threads": count(self.threads),
+            "workers": count(self.workers),
             "fast_paths": self.fast_paths,
             "temp_dir": None if self.temp_dir is None else os.fspath(self.temp_dir),
             "low_memory": bool(self.low_memory),
+            "pipeline": bool(self.pipeline),
         }

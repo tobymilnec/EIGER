@@ -143,6 +143,14 @@ def _positive_int(text: str) -> int:
     return value
 
 
+def _count_or_auto(text: str) -> int | str:
+    """argparse type: an integer of at least 1, or ``auto``."""
+
+    if text == "auto":
+        return text
+    return _positive_int(text)
+
+
 def _read_table(path: Path, **kwargs) -> pd.DataFrame:
     """Read a delimited table with pandas' C parser.
 
@@ -644,7 +652,10 @@ def command_call(args: argparse.Namespace) -> int:
             coordinate_system=getattr(args, "coordinate_system", "unspecified"),
             execution=ExecutionConfig(fast_paths=getattr(args, "fast_paths",
                                                          "auto"),
-                                      threads=getattr(args, "threads", 1)),
+                                      threads=getattr(args, "threads", 1),
+                                      workers=getattr(args, "workers", 1),
+                                      temp_dir=getattr(args, "temp_dir", None),
+                                      pipeline=getattr(args, "pipeline", True)),
         )
     except (CandidateThresholdError, PermutationScanError, ValueError,
             ImportError, FastPathUnavailable) as exc:
@@ -1320,13 +1331,33 @@ def build_parser() -> argparse.ArgumentParser:
                           "numpy code; 'off' always the numpy code; 'require' "
                           "stops if a kernel cannot be used. Results are the "
                           "same in every mode.")
-    run.add_argument("--threads", dest="threads", type=_positive_int, default=1,
-                     metavar="N",
+    run.add_argument("--threads", dest="threads", type=_count_or_auto, default=1,
+                     metavar="N|auto",
                      help="numba threads for the compiled pair kernels "
                           "(default 1). The results are the same for every N. "
                           "Needs the compiled kernels (not --fast-paths off) "
                           "and at most NUMBA_NUM_THREADS (default: the number "
-                          "of cores).")
+                          "of cores). 'auto': the CPUs this run may use "
+                          "(SLURM_CPUS_PER_TASK in a Slurm job) divided by "
+                          "--workers; 1 if --workers is auto.")
+    run.add_argument("--workers", dest="workers", type=_count_or_auto, default=1,
+                     metavar="N|auto",
+                     help="worker processes for the permutation scans "
+                          "(default 1: none). Each uses --threads threads and "
+                          "shares the matrix as a read-only memory map. The "
+                          "results are the same for every N. 'auto': as many "
+                          "as the CPUs and a memory budget of min(48 GiB, 90%% "
+                          "of a cgroup limit, 75%% of RAM) minus 6 GiB allow.")
+    run.add_argument("--temp-dir", dest="temp_dir", default=None, metavar="DIR",
+                     help="directory for the workers' temporary copy of the "
+                          "analysed matrix, written only when the input is not "
+                          "already a memory-mappable .npy in the analysed "
+                          "order and precision (default: the system temporary "
+                          "directory); deleted at the end")
+    run.add_argument("--no-pipeline", dest="pipeline", action="store_false",
+                     help="draw each permutation only when its scan starts, "
+                          "instead of on a second thread while the previous "
+                          "one is scanned (same results; for diagnosis)")
 
     retired = call.add_argument_group("retired options (rejected with a reason)")
     for option in RETIRED_OPTIONS:

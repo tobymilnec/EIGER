@@ -14,8 +14,9 @@ does not run.
 
 Every comparison runs with ``--fast-paths off`` (the numpy code) and
 ``--fast-paths require`` (the compiled kernels, P1 M1), as fail-safe 10 asks,
-and once more with ``--fast-paths require --threads 4`` (the threaded kernel,
-P1 M2).
+once more with ``--fast-paths require --threads 4`` (the threaded kernel,
+P1 M2), and with ``--fast-paths require --threads 2 --workers 3`` (worker
+processes, P1 M3).
 
 The golden files are FROZEN: nobody regenerates them to make this test pass.
 A failure is a stop for the author, whatever the cause.
@@ -79,9 +80,11 @@ def test_fixture_inputs_match_inputs_sha256(golden_inputs):
 
 
 #: ``--fast-paths`` modes every comparison runs under (fail-safe 10), plus
-#: the threaded kernel (P1 M2).
-FAST_PATHS = ("off", "require", "require-threads")
+#: the threaded kernel (P1 M2) and worker processes (P1 M3).
+FAST_PATHS = ("off", "require", "require-threads", "require-workers")
 LOCK_THREADS = 4
+LOCK_WORKERS = 3
+LOCK_WORKER_THREADS = 2
 
 
 def _fast_args(fast: str) -> tuple[tuple[str, ...], dict[str, str]]:
@@ -89,6 +92,10 @@ def _fast_args(fast: str) -> tuple[tuple[str, ...], dict[str, str]]:
     if fast == "require-threads":
         return (("--fast-paths", "require", "--threads", str(LOCK_THREADS)),
                 {"NUMBA_NUM_THREADS": str(LOCK_THREADS)})
+    if fast == "require-workers":
+        return (("--fast-paths", "require", "--threads", str(LOCK_WORKER_THREADS),
+                 "--workers", str(LOCK_WORKERS)),
+                {"NUMBA_NUM_THREADS": str(LOCK_WORKER_THREADS)})
     return ("--fast-paths", fast), {}
 
 
@@ -99,10 +106,20 @@ def _check_kernel(manifest: dict, fast: str) -> list[str]:
     if kernel["used"] is not (fast != "off"):
         problems.append(f"legacy kernel used={kernel['used']} under {fast}")
     threaded = record["threads"]["threaded_calls"]["legacy_covariance"]
-    expected = kernel["calls"] if fast == "require-threads" else 0
+    expected = (kernel["calls"] if fast in ("require-threads", "require-workers")
+                else 0)
     if threaded != expected:
         problems.append(f"{threaded} threaded of {kernel['calls']} legacy calls "
                         f"under {fast}")
+    b_total = manifest["permutations"]["requested"]
+    if fast == "require-workers" and b_total:
+        resolved = manifest["execution"]["resolved"]
+        workers = min(LOCK_WORKERS, b_total)
+        runner = "workers" if workers > 1 else "pipeline"
+        if (resolved["workers"], resolved["permutation_runner"]) != (workers, runner):
+            problems.append(f"workers {resolved['workers']} via "
+                            f"{resolved['permutation_runner']}, expected "
+                            f"{workers} via {runner}")
     return problems
 
 

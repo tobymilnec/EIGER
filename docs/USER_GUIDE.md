@@ -230,9 +230,11 @@ One row per candidate region, in genomic order. `NA` marks a missing value.
   * `axis`: mode, number of axes, status counts, reference points;
   * `timing` and `peak_rss_mb`;
   * `execution`: how the run executed: `threads` (`--threads`), `workers`
-    (always 1 in this version) and `fast_paths` (`--fast-paths`), `temp_dir`,
-    `low_memory`, the process CPU time
-    (`cpu_seconds`), the BLAS library numpy was built with and the BLAS thread
+    (`--workers`), `fast_paths` (`--fast-paths`), `temp_dir`, `low_memory`,
+    `pipeline`, the counts actually used and how `auto` chose them, with a
+    digest of the generator states at every permutation start
+    (`resolved`), the CPU time of the process and of its workers
+    (`cpu_seconds`, `cpu_seconds_children`), the BLAS library numpy was built with and the BLAS thread
     count where it can be detected (`blas`; with the thread environment
     variables that were set), and the versions of Python, numpy, pandas,
     scipy, numba and scikit-learn;
@@ -349,8 +351,9 @@ experimental.
 
 An option of one mode used with the other mode is an error (exit 1), and so is
 `--legacy --mode win` (exit 2). A missing input file is an error (exit 1) with
-a one-line message. Permutation scans run serially: options for threads and
-worker processes are planned for 2.3.1. Exit codes
+a one-line message. `--threads N|auto`, `--workers N|auto`, `--temp-dir DIR`
+and `--no-pipeline` say how the run executes and never change a result
+(see [Runtime and memory](#runtime-and-memory)). Exit codes
 are 0 for success (including no candidates), 1 for an input or method error
 (explained on stderr) and 2 for a command-line usage error.
 
@@ -393,8 +396,32 @@ parse and its temporary copies; a float64 `.npy` analysed as float64 is
 memory-mapped rather than copied when its rows are already in sorted order
 and none are filtered out. `--storage-dtype float32` halves the analysed
 matrix. Measure a representative subset before sizing a whole-genome job. Several million CpGs
-and hundreds of samples take hours. Permutation scans run serially. Progress
-and an estimate of the remaining time go to stderr.
+and hundreds of samples take hours. Progress and an estimate of the
+remaining time go to stderr.
+
+**Faster permutations, same results (2.3.1).** Identical results require
+numpy's own shuffle, drawn serially in v2.2.0's order; at about 6 ns per
+matrix element per permutation it is the floor of a run's time. Three
+options bring a run close to it:
+
+* `--threads N` shares the compiled pair kernels among N threads;
+* the permutation pipeline (on by default; `--no-pipeline` turns it off)
+  draws the next permutation on a second thread while the current one is
+  scanned, holding about one more chromosome of rows;
+* `--workers N` runs the permutation scans in N processes that share the
+  matrix as a memory map. The main process draws the generator states in
+  order; each worker repeats its permutation from that state and runs the
+  same scan. Each worker holds about one and a half times its largest
+  chromosome in float64. A text input, or a `.npy` that must be re-sorted,
+  filtered or converted to another precision, is first written to a
+  temporary `.npy` in `--temp-dir` (default: the system temporary
+  directory), which needs that much free disk.
+
+`--threads auto` and `--workers auto` choose from the CPUs the run may use
+(`SLURM_CPUS_PER_TASK` inside a Slurm job) and, for workers, from a memory
+budget (min(48 GiB, 90 % of the job's cgroup limit, 75 % of RAM) minus
+6 GiB) and a measured estimate of a worker's peak. Every choice is
+recorded in the manifest's `execution.resolved`.
 
 ## Annotating regions with groups (`eiger2 annotate`)
 
@@ -549,8 +576,11 @@ fixed set of regions given as inclusive CpG row ranges.
 `input.coordinate_system`, and `execution=ExecutionConfig(...)`. An
 `ExecutionConfig` (`threads`, `workers`, `fast_paths`, `temp_dir`,
 `low_memory`) says how a run executes and never changes a result; it is
-recorded in the manifest's `execution` block, not in the configuration. In
-this version `workers` must be 1. `fast_paths` is `"auto"` (default),
+recorded in the manifest's `execution` block, not in the configuration.
+`workers` (default 1, or `"auto"`) runs the permutation scans in that many
+worker processes started with `spawn`, so a script that uses them must start
+from an `if __name__ == "__main__":` guard; `pipeline` (default `True`) draws
+the next permutation on a second thread. `fast_paths` is `"auto"` (default),
 `"off"` or `"require"`. `threads` (default 1) shares the compiled pair
 kernels' CpG pairs among that many numba threads; the results are the same
 at every thread count. More than one thread needs the compiled kernels

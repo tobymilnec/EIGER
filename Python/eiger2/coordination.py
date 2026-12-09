@@ -58,7 +58,9 @@ reference's: observed scan seed ``random_seed`` (default 1) and outer replicate
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import json
 import math
 import resource
 import sys
@@ -933,6 +935,234 @@ class LazyPermutedRows:
         self._skip_to(self.n_rows)
 
 
+#: Rows the pipe's producer may hold ahead of the scan; ``None`` means the
+#: largest chromosome block (so about two chromosomes are in memory: the one
+#: being scanned and the next). Tests set it small.
+PIPE_AHEAD_ROWS: int | None = None
+
+
+def _piece_bounds(blocks, n_rows: int, chunk_rows: int) -> list[tuple[int, int]]:
+    """Rows ``0:n_rows`` cut at every chromosome start and every
+    ``chunk_rows`` within a chromosome: the producer's pieces."""
+
+    cuts: list[tuple[int, int]] = []
+    for _name, start, end in blocks:
+        for s in range(start, end, chunk_rows):
+            cuts.append((s, min(s + chunk_rows, end)))
+    if not cuts or cuts[0][0] != 0 or cuts[-1][1] != n_rows or any(
+        a[1] != b[0] for a, b in zip(cuts, cuts[1:], strict=False)
+    ):
+        raise ValueError("chromosome blocks must tile the matrix rows in order")
+    return cuts
+
+
+class PermutationPipe:
+    """The in-process pipeline (P-pipe): permutations drawn one step ahead.
+
+    A producer thread draws the permuted rows of permutations ``1..B`` with
+    exactly the generator calls :func:`permute_rows_into` makes, row by row
+    in v2.2.0's order (``rng.permuted`` on each piece, or the mask-fixed sort
+    keys), into a queue of pieces cut at chromosome starts and at
+    ``chunk_rows``. The scan of permutation ``b`` runs on the calling thread
+    and reads its rows through :meth:`rows` (a :class:`LazyPermutedRows` that
+    takes pieces from the queue instead of drawing), while the producer
+    already draws the rows that follow, including those of ``b + 1``.
+
+    numpy's ``permuted`` releases the GIL, so drawing and scanning overlap.
+    The generator is used by the producer only, and no compiled kernel is
+    ever called from the producer (numba's ``workqueue`` threading layer must
+    not be entered from two threads at once). The pieces in the queue hold
+    at most ``ahead_rows`` rows (default :data:`PIPE_AHEAD_ROWS`, else the
+    largest chromosome block), so memory stays at about two chromosomes.
+
+    The generator state at the start of every permutation is recorded in
+    :attr:`states` (``bit_generator.state`` dicts, ``B + 1`` entries once
+    the producer has finished: the last is the state after permutation B).
+    Every piece is tagged with its permutation and first row, and the
+    consumer checks both, so a piece can never be read by the wrong scan.
+    """
+
+    def __init__(
+        self,
+        base: np.ndarray,
+        rng: np.random.Generator,
+        mask_mode: str,
+        *,
+        blocks,
+        n_permutations: int,
+        all_observed: bool | None = None,
+        chunk_rows: int = 200_000,
+        ahead_rows: int | None = None,
+    ) -> None:
+        import queue
+        import threading
+
+        if mask_mode not in MASK_MODES:
+            raise ValueError(f"mask_mode must be one of {MASK_MODES}")
+        if chunk_rows < 1:
+            raise ValueError("chunk_rows must be at least 1")
+        self.base = base
+        self.mask_mode = mask_mode
+        self.n_rows = int(base.shape[0])
+        self.n_permutations = int(n_permutations)
+        shortcut = mask_mode == "values_with_mask"
+        if not shortcut:
+            shortcut = all_finite(base) if all_observed is None else all_observed
+        self.shortcut = bool(shortcut)
+        self.chunk_rows = int(chunk_rows)
+        self.pieces = _piece_bounds(blocks, self.n_rows, self.chunk_rows)
+        largest = max((e - s for _n, s, e in blocks), default=1)
+        if ahead_rows is None:
+            ahead_rows = PIPE_AHEAD_ROWS if PIPE_AHEAD_ROWS is not None else largest
+        self.ahead_rows = max(1, int(ahead_rows))
+        self.states: list[dict] = []
+        self._rng = rng
+        self._queue: queue.Queue = queue.Queue()
+        self._cond = threading.Condition()
+        self._queued_rows = 0
+        self._stop = False
+        self.peak_queued_rows = 0
+        self._thread = threading.Thread(target=self._produce,
+                                        name="eiger2-permutation-pipe",
+                                        daemon=True)
+        self._thread.start()
+
+    # producer ----------------------------------------------------------------
+
+    def _draw(self, s: int, e: int) -> np.ndarray:
+        piece = np.empty((e - s, self.base.shape[1]), dtype=self.base.dtype)
+        if self.shortcut:
+            self._rng.permuted(self.base[s:e], axis=1, out=piece)
+        else:
+            block = np.asarray(self.base[s:e], dtype=float)
+            piece[...] = _mask_fixed_rows(block, np.isfinite(block), self._rng)
+        return piece
+
+    def _produce(self) -> None:
+        try:
+            for b in range(1, self.n_permutations + 1):
+                self.states.append(self._rng.bit_generator.state)
+                for s, e in self.pieces:
+                    with self._cond:
+                        while (not self._stop and self._queued_rows
+                               and self._queued_rows + (e - s) > self.ahead_rows):
+                            self._cond.wait()
+                        if self._stop:
+                            return
+                    piece = self._draw(s, e)
+                    with self._cond:
+                        self._queued_rows += e - s
+                        self.peak_queued_rows = max(self.peak_queued_rows,
+                                                    self._queued_rows)
+                    self._queue.put((b, s, e, piece))
+            self.states.append(self._rng.bit_generator.state)
+        except BaseException as exc:  # noqa: BLE001 - handed to the consumer
+            self._queue.put(("error", exc))
+
+    # consumer ----------------------------------------------------------------
+
+    def take(self, b: int, start: int) -> np.ndarray:
+        """The next piece, which must be permutation ``b``'s piece starting
+        at row ``start``."""
+
+        import queue
+
+        while True:
+            try:
+                item = self._queue.get(timeout=1.0)
+                break
+            except queue.Empty:
+                if not self._thread.is_alive() and self._queue.empty():
+                    raise RuntimeError("permutation pipe: the producer stopped "
+                                       "without a piece or an error") from None
+        if item[0] == "error":
+            raise RuntimeError(f"permutation pipe: drawing failed "
+                               f"({type(item[1]).__name__}: {item[1]})") from item[1]
+        pb, s, e, piece = item
+        with self._cond:
+            self._queued_rows -= e - s
+            self._cond.notify_all()
+        if pb != b or s != start:
+            raise RuntimeError(f"permutation pipe: expected permutation {b} row "
+                               f"{start}, got permutation {pb} row {s}")
+        return piece
+
+    def rows(self, b: int, keep_rows: int = 0) -> PipedPermutedRows:
+        """Permutation ``b``'s provider for a scan (call ``finish()`` after)."""
+
+        return PipedPermutedRows(self, b, keep_rows=keep_rows)
+
+    def wait(self) -> list[dict]:
+        """Wait for the producer to end; the recorded states."""
+
+        self._thread.join()
+        return self.states
+
+    def close(self) -> None:
+        """Stop the producer and release what it holds (safe to repeat)."""
+
+        import queue
+
+        with self._cond:
+            self._stop = True
+            self._cond.notify_all()
+        while self._thread.is_alive():
+            with contextlib.suppress(queue.Empty):
+                self._queue.get(timeout=0.05)
+            with self._cond:
+                self._queued_rows = 0
+                self._cond.notify_all()
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+
+    def __enter__(self) -> PermutationPipe:
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
+
+
+class PipedPermutedRows(LazyPermutedRows):
+    """Permutation ``b`` of a :class:`PermutationPipe`, served to a scan.
+
+    The same provider as :class:`LazyPermutedRows` (rows in increasing order,
+    look-back, private float64 copies, :meth:`finish`), except that the rows
+    are copied from the pipe's pieces instead of being drawn here.
+    """
+
+    def __init__(self, pipe: PermutationPipe, b: int, *,
+                 keep_rows: int = 0) -> None:
+        super().__init__(pipe.base, None, pipe.mask_mode,
+                         all_observed=pipe.shortcut, chunk_rows=pipe.chunk_rows,
+                         keep_rows=keep_rows)
+        self.pipe = pipe
+        self.b = int(b)
+        self._piece: np.ndarray | None = None
+        self._piece_start = 0
+
+    def _permute(self, start: int, stop: int, out: np.ndarray) -> None:
+        row = start
+        while row < stop:
+            if self._piece is None:
+                self._piece = self.pipe.take(self.b, row)
+                self._piece_start = row
+            offset = row - self._piece_start
+            n = min(stop - row, self._piece.shape[0] - offset)
+            out[row - start:row - start + n] = self._piece[offset:offset + n]
+            row += n
+            if offset + n == self._piece.shape[0]:
+                self._piece = None
+
+    def finish(self) -> None:
+        super().finish()
+        if self._piece is not None:  # pragma: no cover - pieces tile the rows
+            raise RuntimeError(f"permutation pipe: permutation {self.b} ended "
+                               "inside a piece")
+
+
 @dataclass
 class CoordinationFdr:
     thresholds: np.ndarray        # unique observed scores, ascending
@@ -1254,6 +1484,180 @@ def _region_table(
     return table
 
 
+@dataclass
+class PermutationJob:
+    """Everything one permutation scan needs, the same in every runner.
+
+    The in-process runner (:func:`_run_in_process`, serial or with the
+    :class:`PermutationPipe`) and each worker process
+    (:mod:`eiger2.parallel`) call :meth:`scan_permutation`, so the code that
+    turns a generator state into a permutation scan is one function.
+    """
+
+    base: np.ndarray
+    frame: pd.DataFrame
+    profile: CallerProfile
+    config: RegionFdrConfig
+    fast: FastPaths | None
+    geometry: ScanGeometry
+    low_memory: bool
+    lazy: bool
+    all_observed: bool | None = None
+
+    @property
+    def n_permutations(self) -> int:
+        return int(self.config.fdr_replicates)
+
+    def run_scan(self, source: np.ndarray, seed: int, keep_statistic: bool = False):
+        """One scan of a whole matrix ``source`` (the observed matrix, or a
+        permuted genome buffer), as v2.2.0's ``run_scan``."""
+
+        if self.config.scan_mode == "chromosome":
+            return scan_by_chromosome(
+                _RowsOf(source), self.frame, self.profile, seed=seed,
+                keep_statistic=keep_statistic, low_memory=self.low_memory,
+                fast=self.fast, geometry=self.geometry,
+            )
+        return scan(np.asarray(source, dtype=float), self.frame, self.profile,
+                    seed=seed, keep_statistic=keep_statistic, fast=self.fast,
+                    geometry=self.geometry)
+
+    def new_pipe(self, rng: np.random.Generator,
+                 n_permutations: int) -> PermutationPipe:
+        return PermutationPipe(
+            self.base, rng, self.config.mask_mode, blocks=self.geometry.blocks(),
+            n_permutations=n_permutations, all_observed=self.all_observed,
+            chunk_rows=self.config.permutation_chunk_rows,
+        )
+
+    def scan_permutation(self, b: int, *, rng: np.random.Generator | None = None,
+                         rows: PipedPermutedRows | None = None,
+                         buffer: np.ndarray | None = None):
+        """Permutation ``b``'s scan; returns ``(areas, permutations.csv row)``.
+
+        The rows come from ``rows`` (a pipe's provider) or are drawn from
+        ``rng`` (lazily, or into ``buffer`` on the v2.2.0 path), leaving the
+        generator where v2.2.0 leaves it after permutation ``b``.
+        """
+
+        internal_seed = self.config.random_seed + b
+        if rows is not None or self.lazy:
+            if rows is None:
+                rows = LazyPermutedRows(
+                    self.base, rng, self.config.mask_mode,
+                    all_observed=self.all_observed,
+                    chunk_rows=self.config.permutation_chunk_rows,
+                    keep_rows=scan_lookback(self.profile),
+                )
+            result = scan_by_chromosome(rows, self.frame, self.profile,
+                                        seed=internal_seed, low_memory=True,
+                                        fast=self.fast, geometry=self.geometry)
+            rows.finish()
+        else:
+            if buffer is None:
+                buffer = np.empty_like(self.base)
+            permute_rows_into(
+                self.base, buffer, rng, self.config.mask_mode,
+                chunk_rows=self.config.permutation_chunk_rows,
+                all_observed=self.all_observed,
+            )
+            result = self.run_scan(buffer, internal_seed)
+        row = {
+            "replicate": b,
+            "internal_seed": internal_seed,
+            "scan_threshold": float(result.threshold),
+            "n_candidate_edges": int(result.n_candidate_edges),
+            "n_regions": int(len(result.regions)),
+            "null_values": (result.diagnostics or {}).get("null_values"),
+        }
+        return np.asarray(result.areas, float), row
+
+
+def permutation_failed(b: int, b_total: int,
+                       exc: BaseException) -> PermutationScanError:
+    """The error of a failed permutation scan (one text for every runner)."""
+
+    return PermutationScanError(
+        f"permutation scan {b} of {b_total} failed "
+        f"({type(exc).__name__}: {exc}); no FDR is reported for an "
+        "incomplete set of permutation scans"
+    )
+
+
+class _Progress:
+    """v2.2.0's progress lines: the first and last scan and every 30 s."""
+
+    def __init__(self, say, b_total: int) -> None:
+        self.say = say
+        self.b_total = b_total
+        self.t0 = time.perf_counter()
+        self.last = 0.0
+
+    def done(self, b: int, n_regions: int) -> None:
+        elapsed = time.perf_counter() - self.t0
+        if b == 1 or b == self.b_total or elapsed - self.last >= 30.0:
+            self.last = elapsed
+            eta = elapsed / b * (self.b_total - b)
+            self.say(f"permutation {b}/{self.b_total}: {n_regions:,} regions, "
+                     f"elapsed {elapsed:.0f}s, remaining ~{eta:.0f}s, peak RSS "
+                     f"{_peak_rss_mb():,.0f} MB")
+
+
+def _run_in_process(job: PermutationJob, *, pipeline: bool, say, resolved: dict):
+    """Permutations ``1..B`` in this process, in order.
+
+    With ``pipeline`` (lazy path only) a :class:`PermutationPipe` draws the
+    rows on its own thread while this thread scans. Returns the outcomes in
+    ``b`` order and the generator state at each permutation start plus the
+    final one.
+    """
+
+    b_total = job.n_permutations
+    rng = np.random.default_rng(job.config.permutation_seed)
+    progress = _Progress(say, b_total)
+    outcomes: list[tuple[np.ndarray, dict]] = []
+    states: list[dict] = []
+    pipe = job.new_pipe(rng, b_total) if pipeline else None
+    buffer = None if (job.lazy or pipeline) else np.empty_like(job.base)
+    try:
+        for b in range(1, b_total + 1):
+            try:
+                if pipe is not None:
+                    rows = pipe.rows(b, keep_rows=scan_lookback(job.profile))
+                    outcome = job.scan_permutation(b, rows=rows)
+                else:
+                    states.append(rng.bit_generator.state)
+                    outcome = job.scan_permutation(b, rng=rng, buffer=buffer)
+            except Exception as exc:
+                raise permutation_failed(b, b_total, exc) from exc
+            outcomes.append(outcome)
+            progress.done(b, outcome[1]["n_regions"])
+        if pipe is not None:
+            states = list(pipe.wait())
+            resolved["pipeline"] = {"ahead_rows": pipe.ahead_rows,
+                                    "peak_queued_rows": pipe.peak_queued_rows,
+                                    "pieces_per_permutation": len(pipe.pieces)}
+        else:
+            states.append(rng.bit_generator.state)
+    finally:
+        if pipe is not None:
+            pipe.close()
+    return outcomes, states
+
+
+def _states_record(states: list[dict]) -> dict:
+    """The manifest record of the generator states (outside identity): their
+    count and one SHA-256 over all of them, so that runs with different
+    runners can be compared state by state without storing the states."""
+
+    text = json.dumps(_plain(states), sort_keys=True, separators=(",", ":"))
+    return {"bit_generator": states[0]["bit_generator"] if states else None,
+            "states_recorded": len(states),
+            "states_sha256": hashlib.sha256(text.encode()).hexdigest(),
+            "note": "bit_generator.state at the start of each permutation "
+                    "1..B, then after B"}
+
+
 def call_coordinated_regions(
     betas,
     locations,
@@ -1294,19 +1698,28 @@ def call_coordinated_regions(
                          f"got {coordinate_system!r}")
     execution = execution or ExecutionConfig()
     execution.validate()
+    from .parallel import children_cpu_seconds, resolve_threads
+
     cpu_started = time.process_time()
+    children_started = children_cpu_seconds()
     paths: dict[str, Any] = {}
-    fast = FastPaths(execution.fast_paths, threads=int(execution.threads))
+    resolved: dict[str, Any] = {}
+    threads = resolve_threads(execution, resolved)
+    fast = FastPaths(execution.fast_paths, threads=threads)
     with MemoryMonitor() as memory:
         run = _call_coordinated_regions(
             betas, locations, sample_names=sample_names, config=config,
             progress=progress, coordinate_system=coordinate_system,
             low_memory=bool(execution.low_memory), paths=paths, fast=fast,
+            execution=execution, resolved=resolved,
         )
     # v2.3.0 blocks, outside identity (compare_runs): how the run executed.
     run.manifest["execution"] = execution_block(
         execution, cpu_seconds=time.process_time() - cpu_started
     )
+    run.manifest["execution"]["cpu_seconds_children"] = (
+        children_cpu_seconds() - children_started)
+    run.manifest["execution"]["resolved"] = resolved
     run.manifest["memory"] = {**memory.report(), "paths": paths}
     run.manifest["reproducibility"] = reproducibility_block(fast.report())
     return run
@@ -1323,14 +1736,21 @@ def _call_coordinated_regions(
     low_memory: bool = False,
     paths: dict | None = None,
     fast: FastPaths | None = None,
+    execution: ExecutionConfig | None = None,
+    resolved: dict | None = None,
 ) -> RegionFdrRun:
     """The body of :func:`call_coordinated_regions` (the v2.2.0 code path).
 
     ``low_memory`` selects the 2.3.0 memory paths (P1, P2, P6), which give
     the same results; ``paths`` receives which ones ran, for ``memory.paths``.
+    ``execution`` says how the permutation scans run (in process, with the
+    pipeline, or in worker processes; 2.3.1 P-pipe and P5), and ``resolved``
+    receives the thread and worker counts and the recorded generator states.
     """
 
     paths = {} if paths is None else paths
+    resolved = {} if resolved is None else resolved
+    execution = execution or ExecutionConfig(threads=1, workers=1)
 
     config = config or RegionFdrConfig()
     config.validate()
@@ -1352,21 +1772,13 @@ def _call_coordinated_regions(
     if n_cpg < 2:
         raise ValueError("at least two CpGs are required after filtering")
 
-    def provider(source: np.ndarray) -> Callable[[int, int], np.ndarray]:
-        return _RowsOf(source)
-
     # P8: eligibility, chromosome blocks and lag feasibility, once per run.
     geometry = ScanGeometry(frame)
-
-    def run_scan(source: np.ndarray, seed: int, keep_statistic: bool = False):
-        if config.scan_mode == "chromosome":
-            return scan_by_chromosome(
-                provider(source), frame, profile, seed=seed,
-                keep_statistic=keep_statistic, low_memory=low_memory, fast=fast,
-                geometry=geometry,
-            )
-        return scan(np.asarray(source, dtype=float), frame, profile, seed=seed,
-                    keep_statistic=keep_statistic, fast=fast, geometry=geometry)
+    lazy = low_memory and config.scan_mode == "chromosome"
+    job = PermutationJob(base=base, frame=frame, profile=profile, config=config,
+                         fast=fast, geometry=geometry, low_memory=low_memory,
+                         lazy=lazy)
+    run_scan = job.run_scan
 
     say(f"observed scan: {n_cpg:,} CpGs x {n_samples} samples, profile "
         f"{profile.name}")
@@ -1411,7 +1823,6 @@ def _call_coordinated_regions(
         status = "discovery_only"
     elif n_candidates == 0:
         status = "no_candidates"
-    lazy = low_memory and config.scan_mode == "chromosome"
     paths.update({
         "low_memory": bool(low_memory),
         "permutation": ("lazy_per_chromosome" if lazy else "genome_buffer")
@@ -1421,61 +1832,31 @@ def _call_coordinated_regions(
         if low_memory and config.scan_mode == "chromosome" else "v2.2.0",
     })
     if run_permutations:
-        rng = np.random.default_rng(config.permutation_seed)
-        buffer = None if lazy else np.empty_like(base)
-        all_observed = (
+        from .parallel import run_in_workers, workers_for_run
+
+        job.all_observed = (
             all_finite(base) if config.mask_mode == "mask_fixed" else None
         )
         b_total = int(config.fdr_replicates)
+        workers = workers_for_run(execution, job, fast.threads, resolved)
         t1 = time.perf_counter()
-        last_report = 0.0
-        for b in range(1, b_total + 1):
-            internal_seed = config.random_seed + b
-            try:
-                if lazy:
-                    rows = LazyPermutedRows(
-                        base, rng, config.mask_mode, all_observed=all_observed,
-                        chunk_rows=config.permutation_chunk_rows,
-                        keep_rows=scan_lookback(profile),
-                    )
-                    result = scan_by_chromosome(rows, frame, profile,
-                                                seed=internal_seed,
-                                                low_memory=True, fast=fast,
-                                                geometry=geometry)
-                    rows.finish()
-                else:
-                    permute_rows_into(
-                        base, buffer, rng, config.mask_mode,
-                        chunk_rows=config.permutation_chunk_rows,
-                        all_observed=all_observed,
-                    )
-                    result = run_scan(buffer, internal_seed)
-            except Exception as exc:
-                raise PermutationScanError(
-                    f"permutation scan {b} of {b_total} failed "
-                    f"({type(exc).__name__}: {exc}); no FDR is reported for an "
-                    "incomplete set of permutation scans"
-                ) from exc
-            null_scores.append(np.asarray(result.areas, float))
-            per_perm.append({
-                "replicate": b,
-                "internal_seed": internal_seed,
-                "scan_threshold": float(result.threshold),
-                "n_candidate_edges": int(result.n_candidate_edges),
-                "n_regions": int(len(result.regions)),
-                "null_values": (result.diagnostics or {}).get("null_values"),
-            })
-            elapsed = time.perf_counter() - t1
-            if b == 1 or b == b_total or elapsed - last_report >= 30.0:
-                last_report = elapsed
-                eta = elapsed / b * (b_total - b)
-                say(f"permutation {b}/{b_total}: {len(result.regions):,} regions, "
-                    f"elapsed {elapsed:.0f}s, remaining ~{eta:.0f}s, peak RSS "
-                    f"{_peak_rss_mb():,.0f} MB")
-        del buffer
+        if workers > 1:
+            resolved["permutation_runner"] = "workers"
+            outcomes, states = run_in_workers(job, workers=workers,
+                                              execution=execution, say=say,
+                                              resolved=resolved)
+        else:
+            pipeline = bool(execution.pipeline) and lazy
+            resolved["permutation_runner"] = "pipeline" if pipeline else "serial"
+            outcomes, states = _run_in_process(job, pipeline=pipeline, say=say,
+                                               resolved=resolved)
         t_null = time.perf_counter() - t1
-        if len(null_scores) != b_total:  # pragma: no cover - loop raises first
+        if len(outcomes) != b_total:  # pragma: no cover - runners raise first
             raise PermutationScanError("permutation scans are incomplete")
+        for areas, row in outcomes:
+            null_scores.append(areas)
+            per_perm.append(row)
+        resolved["permutation_rng"] = _states_record(states)
 
     fdr = None
     qvalue = None

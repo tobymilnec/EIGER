@@ -1,9 +1,9 @@
 """``ExecutionConfig``: execution knobs kept out of the science (V3-06).
 
-Threads and workers are still fixed at 1; any other value is refused with a
-pointer to 2.3.1. The fast paths (P3, 2.3.1) default to ``auto`` and accept
-``off`` and ``require``. An ``ExecutionConfig`` never changes a result and
-never enters ``resolved_configuration`` or ``settings``.
+Threads (P4) and workers (P5) are positive integers or ``"auto"``; the
+pipeline (P-pipe) is on by default. The fast paths (P3, 2.3.1) default to
+``auto`` and accept ``off`` and ``require``. An ``ExecutionConfig`` never
+changes a result and never enters ``resolved_configuration`` or ``settings``.
 """
 
 from __future__ import annotations
@@ -30,15 +30,29 @@ def test_default_is_serial_with_auto_fast_paths():
     execution.validate()
     assert execution.to_dict() == {
         "threads": 1, "workers": 1, "fast_paths": "auto", "temp_dir": None,
-        "low_memory": True,
+        "low_memory": True, "pipeline": True,
     }
     assert FAST_PATH_MODES == ("off", "auto", "require")
 
 
-@pytest.mark.parametrize("value", [2, 4, np.int64(8)])
-def test_more_than_one_worker_is_still_deferred(value):
-    with pytest.raises(ValueError, match=r"later in 2\.3\.1"):
-        ExecutionConfig(workers=value).validate()
+@pytest.mark.parametrize("value", [2, 4, np.int64(8), "auto"])
+def test_workers_are_accepted(value):
+    ExecutionConfig(workers=value).validate()
+    expected = value if isinstance(value, str) else int(value)
+    assert ExecutionConfig(workers=value).to_dict()["workers"] == expected
+
+
+@pytest.mark.parametrize("name", ["threads", "workers"])
+@pytest.mark.parametrize("value", ["AUTO", "all", "0"])
+def test_only_lowercase_auto_is_a_word(name, value):
+    with pytest.raises(ValueError, match=name):
+        ExecutionConfig(**{name: value}).validate()
+
+
+@pytest.mark.parametrize("value", [0, 1, "yes", None])
+def test_pipeline_must_be_a_bool(value):
+    with pytest.raises(ValueError, match="pipeline must be True or False"):
+        ExecutionConfig(pipeline=value).validate()
 
 
 @pytest.mark.parametrize("value", [2, 4, np.int64(8)])
@@ -143,10 +157,10 @@ def test_explicit_execution_changes_nothing(data, fast_paths):
 def test_invalid_execution_fails_before_any_work(data):
     betas, locations = data
     calls = []
-    with pytest.raises(ValueError, match=r"later in 2\.3\.1"):
+    with pytest.raises(ValueError, match="workers must be at least 1"):
         call_coordinated_regions(
             betas, locations, config=_config(),
-            progress=calls.append, execution=ExecutionConfig(workers=2),
+            progress=calls.append, execution=ExecutionConfig(workers=0),
         )
     assert calls == []
 

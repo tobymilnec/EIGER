@@ -5,7 +5,8 @@
         [--candidate-python python] [--work DIR] [--blas-threads 1,unset] \\
         [--cases PATTERN ...] [--jobs N] [--fail-on-skip] \\
         [--candidate-extra-args "--fast-paths require" --check-fast-paths]
-        [--numba-threads unset --check-threads N]
+        [--numba-threads unset --check-threads N] [--check-workers N]
+        [--fdr-replicates-override B]
 
 Runs every case of ``tools/differential_cases.py`` through ``eiger2 call``
 twice -- once with the reference interpreter (EIGER v2.2.0 installed from its
@@ -35,6 +36,15 @@ setting), so a candidate can run ``--threads N`` with BLAS on one thread
 (P1 M2). ``--check-threads N`` then requires, from each candidate manifest,
 that N threads were requested and that every call of the mode's pair kernel
 ran threaded (for N > 1); otherwise the case is ``NOT_THREADED``, a failure.
+
+``--check-workers N`` (P1 M3) requires, from each candidate manifest of a
+case that ran permutations, that ``min(N, B)`` workers ran them, that with
+more than one the permutations ran in worker processes whose generator end
+states were all checked, and that the recorded generator states equal the
+reference count ``B + 1``; otherwise the case is ``NOT_WORKERS``, a failure.
+``--fdr-replicates-override B`` replaces ``--fdr-replicates`` in every case
+that sets it, for the reference and the candidate alike, so that a worker
+count above the cases' own B = 3 is really exercised.
 
 Reference setup (once), from the repository root::
 
@@ -107,6 +117,45 @@ def thread_problems(manifest: dict, threads: int) -> list[str]:
     if threaded != expected or (threads > 1 and calls == 0):
         problems.append(f"{kernel}: {threaded} threaded of {calls} calls")
     return problems
+
+
+def worker_problems(manifest: dict, workers: int) -> list[str]:
+    """Why this candidate run did not run its permutations on the workers."""
+
+    if (manifest.get("permutations") or {}).get("requested", 0) == 0:
+        return []
+    b_total = int(manifest["permutations"]["requested"])
+    resolved = (manifest.get("execution") or {}).get("resolved") or {}
+    expected = max(1, min(workers, b_total))
+    problems = []
+    if resolved.get("workers") != expected:
+        problems.append(f"workers {resolved.get('workers')!r}, expected {expected}")
+    runner = resolved.get("permutation_runner")
+    if expected > 1:
+        info = resolved.get("worker_run") or {}
+        if runner != "workers":
+            problems.append(f"runner {runner!r}, expected 'workers'")
+        if info.get("states_checked") != b_total:
+            problems.append(f"{info.get('states_checked')!r} worker end states "
+                            f"checked of {b_total}")
+        if info.get("worker_pids", 0) < 1:
+            problems.append("no worker process recorded")
+    elif runner not in ("pipeline", "serial"):
+        problems.append(f"runner {runner!r} with one worker")
+    states = (resolved.get("permutation_rng") or {}).get("states_recorded")
+    if states != b_total + 1:
+        problems.append(f"{states!r} generator states recorded, expected "
+                        f"{b_total + 1}")
+    return problems
+
+
+def _override_b(args: list[str], b_total: int | None) -> list[str]:
+    if b_total is None or "--fdr-replicates" not in args:
+        return list(args)
+    out = list(args)
+    i = out.index("--fdr-replicates")
+    out[i + 1] = str(b_total)
+    return out
 
 
 THREAD_VARIABLES = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
@@ -250,16 +299,18 @@ def run_case(case, blas: str, options, data_dir: Path, runs_dir: Path,
     common = {"chunk_rows": case.chunk_rows, "blas_threads": blas,
               "cwd": runs_dir, "blocks": case.forced_blocks(),
               "numba_threads": options.numba_threads}
-    ref = run_eiger(options.reference_python, inputs + list(case.args),
+    override = options.fdr_replicates_override
+    ref_args = _override_b(case.args, override)
+    ref = run_eiger(options.reference_python, inputs + ref_args,
                     base / "reference", pythonpath=None, **common)
     extra = options.candidate_extra_args.split() if options.candidate_extra_args else []
-    cand = run_eiger(options.candidate_python,
-                     cand_inputs + list(case.cand_args()) + extra,
+    cand_args = _override_b(case.cand_args(), override) + extra
+    cand = run_eiger(options.candidate_python, cand_inputs + cand_args,
                      base / "candidate", pythonpath=options.candidate_pythonpath,
                      **common)
     record["seconds"] = round(ref["seconds"] + cand["seconds"], 2)
-    record["reference_args"] = list(case.args)
-    record["candidate_args"] = list(case.cand_args()) + extra
+    record["reference_args"] = ref_args
+    record["candidate_args"] = cand_args
     if ref["exit"] != 0 or cand["exit"] != 0:
         record.update(outcome="ERROR" if ref["exit"] == cand["exit"] else "DIFFERENT",
                       detail=f"exit codes: reference {ref['exit']}, candidate "
@@ -296,6 +347,15 @@ def run_case(case, blas: str, options, data_dir: Path, runs_dir: Path,
         if problems and record["outcome"] == "IDENTICAL":
             record["outcome"] = "NOT_THREADED"
         differences = [*differences, *(f"threads: {p}" for p in problems)]
+    if options.check_workers is not None:
+        manifest = json.loads((base / "candidate" / "run_manifest.json").read_text())
+        problems = worker_problems(manifest, options.check_workers)
+        resolved = (manifest.get("execution") or {}).get("resolved") or {}
+        record["workers"] = {k: resolved.get(k) for k in
+                             ("workers", "permutation_runner", "worker_run")}
+        if problems and record["outcome"] == "IDENTICAL":
+            record["outcome"] = "NOT_WORKERS"
+        differences = [*differences, *(f"workers: {p}" for p in problems)]
     record["differences"] = differences
     return record
 
@@ -342,6 +402,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check-threads", type=int, default=None, metavar="N",
                         help="fail a case whose candidate did not request N "
                              "threads or did not run its pair kernel threaded")
+    parser.add_argument("--check-workers", type=int, default=None, metavar="N",
+                        help="fail a case whose candidate did not run its "
+                             "permutations on min(N, B) worker processes")
+    parser.add_argument("--fdr-replicates-override", type=int, default=None,
+                        metavar="B",
+                        help="replace --fdr-replicates in every case that sets "
+                             "it, for both the reference and the candidate")
     parser.add_argument("--allow-environment-mismatch", action="store_true",
                         help="do not require identical dependency versions")
     options = parser.parse_args(argv)

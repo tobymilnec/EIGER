@@ -17,6 +17,7 @@ permutation rescans in :func:`eiger2.coordination.call_coordinated_regions`.
 
 from __future__ import annotations
 
+import math
 import warnings
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
@@ -1354,6 +1355,12 @@ def segment(
     if hits.size == 0:
         return np.empty((0, 2), dtype=int)
     gaps = np.diff(hits) - 1                 # non-passing edges between hits
+    if float(max_gap_edges) != math.floor(float(max_gap_edges)):
+        # v2.2.0's loop compared a running gap count with the value, which a
+        # cast to int would silently change for fractional values (M2 review
+        # nit N1); no caller passes one, so refuse it.
+        raise ValueError(f"max_gap_edges must be a whole number; got "
+                         f"{max_gap_edges!r}")
     allowed = max(int(max_gap_edges), 0)
     if allowed:
         # ineligible edges strictly between consecutive hits
