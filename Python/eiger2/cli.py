@@ -131,6 +131,18 @@ from .fastpath import FastPathUnavailable
 # --------------------------------------------------------------------------
 
 
+def _positive_int(text: str) -> int:
+    """argparse type: an integer of at least 1."""
+
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected an integer, got {text!r}") from None
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1, got {value}")
+    return value
+
+
 def _read_table(path: Path, **kwargs) -> pd.DataFrame:
     """Read a delimited table with pandas' C parser.
 
@@ -631,7 +643,8 @@ def command_call(args: argparse.Namespace) -> int:
             matrix, locations, sample_names=samples, config=config, progress=say,
             coordinate_system=getattr(args, "coordinate_system", "unspecified"),
             execution=ExecutionConfig(fast_paths=getattr(args, "fast_paths",
-                                                         "auto")),
+                                                         "auto"),
+                                      threads=getattr(args, "threads", 1)),
         )
     except (CandidateThresholdError, PermutationScanError, ValueError,
             ImportError, FastPathUnavailable) as exc:
@@ -1307,6 +1320,13 @@ def build_parser() -> argparse.ArgumentParser:
                           "numpy code; 'off' always the numpy code; 'require' "
                           "stops if a kernel cannot be used. Results are the "
                           "same in every mode.")
+    run.add_argument("--threads", dest="threads", type=_positive_int, default=1,
+                     metavar="N",
+                     help="numba threads for the compiled pair kernels "
+                          "(default 1). The results are the same for every N. "
+                          "Needs the compiled kernels (not --fast-paths off) "
+                          "and at most NUMBA_NUM_THREADS (default: the number "
+                          "of cores).")
 
     retired = call.add_argument_group("retired options (rejected with a reason)")
     for option in RETIRED_OPTIONS:

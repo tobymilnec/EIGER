@@ -5,6 +5,7 @@
         [--candidate-python python] [--work DIR] [--blas-threads 1,unset] \\
         [--cases PATTERN ...] [--jobs N] [--fail-on-skip] \\
         [--candidate-extra-args "--fast-paths require" --check-fast-paths]
+        [--numba-threads unset --check-threads N]
 
 Runs every case of ``tools/differential_cases.py`` through ``eiger2 call``
 twice -- once with the reference interpreter (EIGER v2.2.0 installed from its
@@ -27,6 +28,13 @@ kernels (P1 M1). ``--check-fast-paths`` then also requires, from each
 candidate manifest, that every kernel the case's mode needs passed its
 self-test and was actually called; a case that is identical but ran the
 numpy code is reported as ``NOT_FAST``, a failure (P1 fail-safe 1).
+
+``--numba-threads`` sets ``NUMBA_NUM_THREADS`` for both interpreters
+independently of ``--blas-threads`` (default ``follow``: as the BLAS
+setting), so a candidate can run ``--threads N`` with BLAS on one thread
+(P1 M2). ``--check-threads N`` then requires, from each candidate manifest,
+that N threads were requested and that every call of the mode's pair kernel
+ran threaded (for N > 1); otherwise the case is ``NOT_THREADED``, a failure.
 
 Reference setup (once), from the repository root::
 
@@ -76,6 +84,31 @@ def fast_path_problems(manifest: dict) -> list[str]:
             problems.append(f"{name}: {entry}")
     return problems
 
+
+#: The kernel of each mode that runs threaded under ``--threads`` > 1.
+THREADED_KERNEL = {"win": "pair_statistic", "adj": "legacy_covariance"}
+
+
+def thread_problems(manifest: dict, threads: int) -> list[str]:
+    """Why this candidate run did not run its pair kernel on ``threads``."""
+
+    record = (manifest.get("reproducibility") or {}).get("fast_paths") or {}
+    info = record.get("threads") or {}
+    problems = []
+    if info.get("requested") != threads:
+        problems.append(f"threads requested {info.get('requested')!r}, "
+                        f"expected {threads}")
+    kernel = THREADED_KERNEL.get(manifest.get("mode"))
+    if kernel is None:
+        return [*problems, f"manifest mode {manifest.get('mode')!r} unknown"]
+    calls = ((record.get("kernels") or {}).get(kernel) or {}).get("calls", 0)
+    threaded = (info.get("threaded_calls") or {}).get(kernel, 0)
+    expected = calls if threads > 1 else 0
+    if threaded != expected or (threads > 1 and calls == 0):
+        problems.append(f"{kernel}: {threaded} threaded of {calls} calls")
+    return problems
+
+
 THREAD_VARIABLES = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
                     "VECLIB_MAXIMUM_THREADS", "NUMBA_NUM_THREADS")
 PROBE = r"""
@@ -102,7 +135,8 @@ print(json.dumps(info))
 SAME_ENVIRONMENT = ("python", "numpy", "pandas", "scipy", "numba", "blas")
 
 
-def clean_environment(blas_threads: str, pythonpath: str | None) -> dict[str, str]:
+def clean_environment(blas_threads: str, pythonpath: str | None,
+                      numba_threads: str = "follow") -> dict[str, str]:
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": os.environ.get("HOME", "/tmp"),
@@ -115,6 +149,10 @@ def clean_environment(blas_threads: str, pythonpath: str | None) -> dict[str, st
     }
     if blas_threads != "unset":
         env.update(dict.fromkeys(THREAD_VARIABLES, blas_threads))
+    if numba_threads != "follow":
+        env.pop("NUMBA_NUM_THREADS", None)
+        if numba_threads != "unset":
+            env["NUMBA_NUM_THREADS"] = numba_threads
     if pythonpath:
         env["PYTHONPATH"] = pythonpath
     return env
@@ -141,7 +179,8 @@ def candidate_help(python: str, pythonpath: str | None, cwd: Path) -> str:
 
 def run_eiger(python: str, args: list[str], out: Path, *, chunk_rows: int | None,
               blas_threads: str, pythonpath: str | None, cwd: Path,
-              blocks: dict[str, int] | None = None) -> dict:
+              blocks: dict[str, int] | None = None,
+              numba_threads: str = "follow") -> dict:
     """Run ``eiger2 call``; ``blocks`` maps driver options (``finite-block-rows``,
     ``scan-block-rows``, ...) to the internal block sizes they force."""
 
@@ -158,7 +197,8 @@ def run_eiger(python: str, args: list[str], out: Path, *, chunk_rows: int | None
                    "--", "call", *args, "--out", str(out)]
     started = time.perf_counter()
     result = subprocess.run(command, capture_output=True, text=True, cwd=cwd,
-                            env=clean_environment(blas_threads, pythonpath))
+                            env=clean_environment(blas_threads, pythonpath,
+                                                  numba_threads))
     (out.parent / f"{out.name}.stdout").write_text(result.stdout)
     (out.parent / f"{out.name}.stderr").write_text(result.stderr)
     return {"exit": result.returncode, "seconds": time.perf_counter() - started,
@@ -208,7 +248,8 @@ def run_case(case, blas: str, options, data_dir: Path, runs_dir: Path,
     inputs = cases_module.input_args(case, data_dir)
     cand_inputs = cases_module.candidate_input_args(case, data_dir)
     common = {"chunk_rows": case.chunk_rows, "blas_threads": blas,
-              "cwd": runs_dir, "blocks": case.forced_blocks()}
+              "cwd": runs_dir, "blocks": case.forced_blocks(),
+              "numba_threads": options.numba_threads}
     ref = run_eiger(options.reference_python, inputs + list(case.args),
                     base / "reference", pythonpath=None, **common)
     extra = options.candidate_extra_args.split() if options.candidate_extra_args else []
@@ -247,6 +288,14 @@ def run_case(case, blas: str, options, data_dir: Path, runs_dir: Path,
         if problems and record["outcome"] == "IDENTICAL":
             record["outcome"] = "NOT_FAST"
         differences = [*differences, *(f"fast path: {p}" for p in problems)]
+    if options.check_threads is not None:
+        manifest = json.loads((base / "candidate" / "run_manifest.json").read_text())
+        problems = thread_problems(manifest, options.check_threads)
+        record["threads"] = ((manifest.get("reproducibility") or {}).get(
+            "fast_paths") or {}).get("threads")
+        if problems and record["outcome"] == "IDENTICAL":
+            record["outcome"] = "NOT_THREADED"
+        differences = [*differences, *(f"threads: {p}" for p in problems)]
     record["differences"] = differences
     return record
 
@@ -286,6 +335,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check-fast-paths", action="store_true",
                         help="fail a case whose candidate did not run every "
                              "compiled kernel its mode needs")
+    parser.add_argument("--numba-threads", default="follow",
+                        help="NUMBA_NUM_THREADS for both interpreters: an "
+                             "integer, 'unset', or 'follow' (default: as "
+                             "--blas-threads)")
+    parser.add_argument("--check-threads", type=int, default=None, metavar="N",
+                        help="fail a case whose candidate did not request N "
+                             "threads or did not run its pair kernel threaded")
     parser.add_argument("--allow-environment-mismatch", action="store_true",
                         help="do not require identical dependency versions")
     options = parser.parse_args(argv)

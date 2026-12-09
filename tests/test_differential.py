@@ -149,3 +149,34 @@ def test_differential_against_the_reference(tmp_path):
         "--fail-on-skip",
     ])
     assert code == 0
+
+
+def test_numba_threads_are_set_apart_from_blas():
+    differential = _load("differential")
+    env = differential.clean_environment("1", None)
+    assert env["NUMBA_NUM_THREADS"] == "1" and env["OMP_NUM_THREADS"] == "1"
+    env = differential.clean_environment("1", None, "unset")
+    assert "NUMBA_NUM_THREADS" not in env and env["VECLIB_MAXIMUM_THREADS"] == "1"
+    env = differential.clean_environment("unset", None, "16")
+    assert env["NUMBA_NUM_THREADS"] == "16" and "OMP_NUM_THREADS" not in env
+    assert "NUMBA_NUM_THREADS" not in differential.clean_environment("unset", None)
+
+
+def _threads_manifest(mode, requested, calls, threaded):
+    kernel = {"win": "pair_statistic", "adj": "legacy_covariance"}[mode]
+    return {"mode": mode, "reproducibility": {"fast_paths": {
+        "kernels": {kernel: {"calls": calls}},
+        "threads": {"requested": requested,
+                    "threaded_calls": {kernel: threaded}}}}}
+
+
+def test_thread_check():
+    problems = _load("differential").thread_problems
+    assert problems(_threads_manifest("win", 8, 27, 27), 8) == []
+    assert problems(_threads_manifest("adj", 2, 4, 4), 2) == []
+    assert problems(_threads_manifest("win", 1, 27, 0), 1) == []
+    assert problems(_threads_manifest("win", 8, 27, 26), 8)      # one serial call
+    assert problems(_threads_manifest("win", 8, 0, 0), 8)        # kernel never ran
+    assert problems(_threads_manifest("win", 4, 27, 27), 8)      # wrong count
+    assert problems(_threads_manifest("win", 1, 27, 3), 1)       # threaded at 1
+    assert problems({"mode": "win"}, 8)                          # no record

@@ -21,6 +21,27 @@ environment, with the compiled kernels on or off.
   passes, else the numpy code); `eiger2 selftest [--require]`. The manifest
   records, per kernel, its self-test status, whether it was used and how
   often it was called (`reproducibility.fast_paths`).
+- `eiger2 call --threads N` (`ExecutionConfig.threads`): the compiled pair
+  kernels (mode `win`'s pair statistic, mode `adj`'s imputation and
+  covariance) share their CpG pairs among N numba threads. Each chunk of
+  pairs runs the serial kernel and writes only its own outputs; no float is
+  combined across threads, so the results are the same at every N. Needs
+  the compiled kernels and at most `NUMBA_NUM_THREADS` threads; both are
+  errors otherwise, never a silent fallback. The manifest records the
+  threads requested, numba's pool and threading layer, and how many kernel
+  calls ran threaded (`reproducibility.fast_paths.threads`).
+
+### Changed
+
+- Faster, same results: candidate regions are segmented with array
+  operations instead of an edge-by-edge loop; edge eligibility, chromosome
+  blocks and lag feasibility are computed once per run instead of once per
+  scan; the axis margin test evaluates the t-distribution for batches of
+  regions in one call each (scipy's `t.sf`/`t.ppf` are elementwise, so each
+  value has the bits of the per-region call).
+- The kernel self-test (now version 2) also covers the threaded kernels,
+  and its cached verdict is keyed by the numpy reference code as well as by
+  the kernel code.
 
 ## [2.3.0]
 

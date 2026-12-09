@@ -112,6 +112,7 @@ __all__ = [
     "PermutationScanError",
     "RegionFdrConfig",
     "RegionFdrRun",
+    "ScanGeometry",
     "ScanResult",
     "all_finite",
     "call_coordinated_regions",
@@ -372,6 +373,46 @@ def _finish(
     )
 
 
+class ScanGeometry:
+    """Per-run invariants of the scans (P8): which edges are eligible, the
+    chromosome blocks and each chromosome's lag feasibility.
+
+    They depend on the locations and the geometry settings
+    (``max_cpg_gap_bp``, ``window``, ``null_min_lag``) only, never on the
+    matrix or the seed, so a run computes them once instead of once per
+    scan (the observed scan and every permutation scan). The values are the
+    ones :func:`eligible_edges`, :func:`_chromosome_blocks` and
+    :func:`chromosome_lag_feasibility` return; the arrays are read-only and
+    the dicts must not be modified.
+    """
+
+    def __init__(self, locations: pd.DataFrame) -> None:
+        self.locations = locations
+        self._cache: dict[tuple, Any] = {}
+
+    def blocks(self) -> list[tuple[str, int, int]]:
+        key = ("blocks",)
+        if key not in self._cache:
+            self._cache[key] = _chromosome_blocks(self.locations["chr"].to_numpy())
+        return self._cache[key]
+
+    def eligible(self, cfg: Eiger2Config) -> np.ndarray:
+        key = ("eligible", cfg.max_cpg_gap_bp)
+        if key not in self._cache:
+            eligible = eligible_edges(self.locations, cfg)
+            eligible.setflags(write=False)
+            self._cache[key] = eligible
+        return self._cache[key]
+
+    def feasibility(self, cfg: Eiger2Config) -> dict[str, dict]:
+        key = ("feasibility", cfg.max_cpg_gap_bp, cfg.window, cfg.null_min_lag)
+        if key not in self._cache:
+            self._cache[key] = chromosome_lag_feasibility(
+                self.locations, cfg, observed_eligible=self.eligible(cfg),
+            )
+        return self._cache[key]
+
+
 def scan(
     betas: np.ndarray,
     locations: pd.DataFrame,
@@ -380,6 +421,7 @@ def scan(
     seed: int = 1,
     keep_statistic: bool = False,
     fast: FastPaths | None = None,
+    geometry: ScanGeometry | None = None,
 ) -> ScanResult:
     """One complete scan of a whole matrix (reference ``vfdr.callers.scan``).
 
@@ -387,6 +429,8 @@ def scan(
     caller may vary between them is ``betas`` (and the internal ``seed``).
     ``fast`` (:class:`~eiger2.fastpath.FastPaths`) selects the compiled
     kernels, which give the same bits; ``None`` runs the numpy code.
+    ``geometry`` (:class:`ScanGeometry`) serves the run's cached edge
+    eligibility; ``None`` computes it.
     """
 
     kernels = fast.for_kind(profile.kind) if fast is not None else None
@@ -428,7 +472,8 @@ def scan(
     else:  # pragma: no cover - validated upstream
         raise ValueError(profile.kind)
 
-    eligible = eligible_edges(locations, cfg)
+    eligible = (geometry.eligible(cfg) if geometry is not None
+                else eligible_edges(locations, cfg))
     return _finish(stat, eligible, threshold, profile, keep_statistic, diagnostics)
 
 
@@ -467,6 +512,7 @@ def scan_by_chromosome(
     keep_statistic: bool = False,
     low_memory: bool = False,
     fast: FastPaths | None = None,
+    geometry: ScanGeometry | None = None,
 ) -> ScanResult:
     """The same scan, one chromosome at a time (reference ``scan_streamed``).
 
@@ -497,16 +543,19 @@ def scan_by_chromosome(
 
     ``fast`` selects the compiled kernels (:mod:`eiger2.fastpath`): the same
     rows are requested in the same order and the same bits come out.
+    ``geometry`` (:class:`ScanGeometry`) serves the run's cached eligibility,
+    chromosome blocks and lag feasibility; ``None`` computes them.
     """
 
     n_cpg = len(locations)
-    chrom = locations["chr"].to_numpy()
-    all_blocks = _chromosome_blocks(chrom)
+    if geometry is None:
+        geometry = ScanGeometry(locations)
+    all_blocks = geometry.blocks()
     kernels = fast.for_kind(profile.kind) if fast is not None else None
 
     if profile.kind == "legacy":
         cfg = _legacy_config(profile)
-        eligible = eligible_edges(locations, cfg)
+        eligible = geometry.eligible(cfg)
         processing = _legacy_processing()
         stat = np.full(n_cpg - 1, np.nan)
         for _name, start, end in all_blocks:
@@ -532,10 +581,8 @@ def scan_by_chromosome(
         }
     elif profile.kind == "newer":
         cfg = eiger2_config(profile, seed=seed)
-        eligible = eligible_edges(locations, cfg)
-        feasibility = chromosome_lag_feasibility(
-            locations, cfg, observed_eligible=eligible
-        )
+        eligible = geometry.eligible(cfg)
+        feasibility = geometry.feasibility(cfg)
         blocks = [(n, s, e) for n, s, e in all_blocks if feasibility[n]["feasible"]]
         lags = _draw_lags(blocks, feasibility, cfg)
         pad = max(cfg.window, 2)
@@ -1249,7 +1296,7 @@ def call_coordinated_regions(
     execution.validate()
     cpu_started = time.process_time()
     paths: dict[str, Any] = {}
-    fast = FastPaths(execution.fast_paths)
+    fast = FastPaths(execution.fast_paths, threads=int(execution.threads))
     with MemoryMonitor() as memory:
         run = _call_coordinated_regions(
             betas, locations, sample_names=sample_names, config=config,
@@ -1308,14 +1355,18 @@ def _call_coordinated_regions(
     def provider(source: np.ndarray) -> Callable[[int, int], np.ndarray]:
         return _RowsOf(source)
 
+    # P8: eligibility, chromosome blocks and lag feasibility, once per run.
+    geometry = ScanGeometry(frame)
+
     def run_scan(source: np.ndarray, seed: int, keep_statistic: bool = False):
         if config.scan_mode == "chromosome":
             return scan_by_chromosome(
                 provider(source), frame, profile, seed=seed,
                 keep_statistic=keep_statistic, low_memory=low_memory, fast=fast,
+                geometry=geometry,
             )
         return scan(np.asarray(source, dtype=float), frame, profile, seed=seed,
-                    keep_statistic=keep_statistic, fast=fast)
+                    keep_statistic=keep_statistic, fast=fast, geometry=geometry)
 
     say(f"observed scan: {n_cpg:,} CpGs x {n_samples} samples, profile "
         f"{profile.name}")
@@ -1389,7 +1440,8 @@ def _call_coordinated_regions(
                     )
                     result = scan_by_chromosome(rows, frame, profile,
                                                 seed=internal_seed,
-                                                low_memory=True, fast=fast)
+                                                low_memory=True, fast=fast,
+                                                geometry=geometry)
                     rows.finish()
                 else:
                     permute_rows_into(

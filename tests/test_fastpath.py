@@ -61,26 +61,52 @@ def _recursive_pairwise(n: int, start: int = 0, out=None):
 # --------------------------------------------------------------------------
 
 
+#: The threaded kernels (P4) and the serial kernel each one runs per chunk.
+THREADED = {"pair_statistic_threaded": "pair_statistic",
+            "legacy_covariance_threaded": "legacy_covariance"}
+
+
 @needs_numba
-def test_kernel_source_has_no_fastmath_recursion_or_prange():
+def test_kernel_source_has_no_fastmath_recursion_or_float_reduction():
+    """fastmath off and no recursion everywhere; ``prange`` only in the
+    threaded kernels, whose loop body accumulates nothing and only runs the
+    serial kernel on its own slice of the output (P1 fail-safe 4: no
+    ``prange`` reduction over floats)."""
+
     source = KERNEL_SOURCE.read_text()
     tree = ast.parse(source)
     jit = next(node for node in tree.body if isinstance(node, ast.Assign)
                and getattr(node.targets[0], "id", "") == "_JIT")
     options = ast.literal_eval(jit.value)
     assert options["fastmath"] is False and options["cache"] is True
-    assert "prange" not in source and "parallel" not in options
+    assert "parallel" not in options
     from eiger2 import _kernels
 
     assert {**options, "inline": "always"} == _kernels._JIT_INLINE
-    decorators = {ast.unparse(d) for node in tree.body
-                  if isinstance(node, ast.FunctionDef) for d in node.decorator_list}
-    assert decorators == {"nb.njit(**_JIT)", "nb.njit(**_JIT_INLINE)"}
-    for node in tree.body:
-        if isinstance(node, ast.FunctionDef):
-            called = {c.func.id for c in ast.walk(node)
-                      if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)}
-            assert node.name not in called, f"{node.name} recurses"
+    assert {**options, "parallel": True} == _kernels._JIT_PARALLEL
+    functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)]
+    for node in functions:
+        decorators = {ast.unparse(d) for d in node.decorator_list}
+        parallel = decorators == {"nb.njit(**_JIT_PARALLEL)"}
+        assert parallel == (node.name in THREADED), node.name
+        if not parallel:
+            assert decorators <= {"nb.njit(**_JIT)", "nb.njit(**_JIT_INLINE)"}
+            assert "prange" not in ast.unparse(node), node.name
+        called = {c.func.id for c in ast.walk(node)
+                  if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)}
+        assert node.name not in called, f"{node.name} recurses"
+    for name, serial in THREADED.items():
+        node = next(f for f in functions if f.name == name)
+        loops = [n for n in ast.walk(node) if isinstance(n, ast.For)]
+        assert len(loops) == 1 and ast.unparse(loops[0].iter).startswith("nb.prange(")
+        body = loops[0].body
+        assert not any(isinstance(n, ast.AugAssign) for b in body for n in ast.walk(b))
+        # lo = ...; hi = ...; serial(..., out[lo:hi], ...)
+        assigned = [t.id for b in body if isinstance(b, ast.Assign) for t in b.targets]
+        assert assigned == ["lo", "hi"], assigned
+        calls = [b.value for b in body if isinstance(b, ast.Expr)]
+        assert len(calls) == 1 and calls[0].func.id == serial
+        assert "out[lo:hi]" in {ast.unparse(a) for a in calls[0].args}
 
 
 def test_import_eiger2_does_not_import_numba():
@@ -182,12 +208,45 @@ def test_selftest_catches_a_kernel_that_sums_in_the_wrong_order():
         k.centre_rows(x, out, full, s1, s2, *plan)
         out[0, 0] = np.nextafter(out[0, 0], np.inf)
 
-    mutated = types.SimpleNamespace(centre_rows=shifted_centre,
-                                    pair_statistic=sequential_pair,
-                                    legacy_covariance=wrong_impute)
+    mutated = types.SimpleNamespace(
+        centre_rows=shifted_centre, pair_statistic=sequential_pair,
+        legacy_covariance=wrong_impute,
+        pair_statistic_threaded=k.pair_statistic_threaded,
+        legacy_covariance_threaded=k.legacy_covariance_threaded)
     verdicts = fastpath._selftest_kernels(mutated, fastpath._legacy_reference())
     for name in fastpath.KERNELS:
         assert verdicts[name]["status"] == "failed", (name, verdicts[name])
+
+
+@needs_numba
+def test_selftest_catches_a_wrong_threaded_kernel():
+    """Correct serial kernels and wrong threaded ones: the kernel fails."""
+
+    from eiger2 import _kernels as k
+
+    def last_chunk_lost(res, full, s1, s2, a0, b0, n_pairs, corr, required, out,
+                        *plan_and_chunk):
+        *plan, chunk = plan_and_chunk
+        k.pair_statistic_threaded(res, full, s1, s2, a0, b0, n_pairs, corr,
+                                  required, out, *plan, chunk)
+        out[-1:] = np.nan
+
+    def off_by_one_row(x, out, impute, *plan_and_chunk):
+        *plan, chunk = plan_and_chunk
+        k.legacy_covariance_threaded(x, out, impute, *plan, chunk)
+        if out.size > 1:
+            out[1] = out[0]
+
+    mutated = types.SimpleNamespace(
+        centre_rows=k.centre_rows, pair_statistic=k.pair_statistic,
+        legacy_covariance=k.legacy_covariance,
+        pair_statistic_threaded=last_chunk_lost,
+        legacy_covariance_threaded=off_by_one_row)
+    verdicts = fastpath._selftest_kernels(mutated, fastpath._legacy_reference())
+    assert verdicts["centre"]["status"] == "passed"
+    for name in ("pair_statistic", "legacy_covariance"):
+        assert verdicts[name]["status"] == "failed", (name, verdicts[name])
+        assert "threaded" in verdicts[name]["reason"]
 
 
 @needs_numba
@@ -366,3 +425,57 @@ def test_small_sample_counts(n_samples):
                                    axis_mode="off"),
             execution=ExecutionConfig(fast_paths=fast)) for fast in ("off", "require")]
         _same_run(*runs)
+
+
+# --------------------------------------------------------------------------
+# threads (P4): the same bits at every thread count
+# --------------------------------------------------------------------------
+
+
+@needs_numba
+@pytest.mark.parametrize("mode", ["win", "adj"])
+@pytest.mark.parametrize("scan_mode", ["chromosome", "whole"])
+@pytest.mark.parametrize("mask_mode", ["values_with_mask", "mask_fixed"])
+def test_threads_give_the_numpy_bits(dataset, monkeypatch, mode, scan_mode,
+                                     mask_mode):
+    import numba
+
+    # Small chunks, so these small matrices are split among the threads.
+    monkeypatch.setattr(fastpath, "THREAD_CHUNK_PAIRS", 7)
+    betas, locations = dataset
+    cfg = RegionFdrConfig(fdr_replicates=3, profile=_profile(mode),
+                          scan_mode=scan_mode, mask_mode=mask_mode,
+                          axis_mode="off")
+    reference = call_coordinated_regions(
+        betas, locations, config=cfg, execution=ExecutionConfig(fast_paths="off"))
+    pool = int(numba.config.NUMBA_NUM_THREADS)
+    kernel = "pair_statistic" if mode == "win" else "legacy_covariance"
+    for threads in sorted({1, min(2, pool), min(3, pool), pool}):
+        run = call_coordinated_regions(
+            betas, locations, config=cfg,
+            execution=ExecutionConfig(fast_paths="require", threads=threads))
+        _same_run(reference, run)
+        record = run.manifest["reproducibility"]["fast_paths"]
+        assert record["threads"]["requested"] == threads
+        assert run.manifest["execution"]["threads"] == threads
+        threaded = record["threads"]["threaded_calls"][kernel]
+        assert (threaded > 0) is (threads > 1), record["threads"]
+        if threads > 1:
+            assert threaded == record["kernels"][kernel]["calls"]
+            assert record["threads"]["threading_layer"]
+            assert record["threads"]["numba_thread_pool"] == pool
+        assert record["threads"]["threaded_calls"]["centre"] == 0
+
+
+@needs_numba
+def test_more_threads_than_numbas_pool_is_an_error(dataset):
+    import numba
+
+    betas, locations = dataset
+    too_many = int(numba.config.NUMBA_NUM_THREADS) + 1
+    with pytest.raises(ValueError, match="exceeds numba's thread pool"):
+        call_coordinated_regions(
+            betas, locations,
+            config=RegionFdrConfig(fdr_replicates=1, profile=_profile("win"),
+                                   axis_mode="off"),
+            execution=ExecutionConfig(fast_paths="require", threads=too_many))

@@ -35,11 +35,23 @@ def test_default_is_serial_with_auto_fast_paths():
     assert FAST_PATH_MODES == ("off", "auto", "require")
 
 
-@pytest.mark.parametrize("name", ["threads", "workers"])
 @pytest.mark.parametrize("value", [2, 4, np.int64(8)])
-def test_more_than_one_thread_or_worker_is_deferred_to_2_3_1(name, value):
-    with pytest.raises(ValueError, match=r"available in 2\.3\.1"):
-        ExecutionConfig(**{name: value}).validate()
+def test_more_than_one_worker_is_still_deferred(value):
+    with pytest.raises(ValueError, match=r"later in 2\.3\.1"):
+        ExecutionConfig(workers=value).validate()
+
+
+@pytest.mark.parametrize("value", [2, 4, np.int64(8)])
+@pytest.mark.parametrize("mode", ["auto", "require"])
+def test_threads_are_accepted_with_the_compiled_kernels(value, mode):
+    ExecutionConfig(threads=value, fast_paths=mode).validate()
+    assert ExecutionConfig(threads=value).to_dict()["threads"] == int(value)
+
+
+def test_threads_without_the_compiled_kernels_are_an_error():
+    with pytest.raises(ValueError, match="needs the compiled kernels"):
+        ExecutionConfig(threads=2, fast_paths="off").validate()
+    ExecutionConfig(threads=1, fast_paths="off").validate()
 
 
 @pytest.mark.parametrize("name", ["threads", "workers"])
@@ -131,10 +143,10 @@ def test_explicit_execution_changes_nothing(data, fast_paths):
 def test_invalid_execution_fails_before_any_work(data):
     betas, locations = data
     calls = []
-    with pytest.raises(ValueError, match=r"available in 2\.3\.1"):
+    with pytest.raises(ValueError, match=r"later in 2\.3\.1"):
         call_coordinated_regions(
             betas, locations, config=_config(),
-            progress=calls.append, execution=ExecutionConfig(threads=2),
+            progress=calls.append, execution=ExecutionConfig(workers=2),
         )
     assert calls == []
 

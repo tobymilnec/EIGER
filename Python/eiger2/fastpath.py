@@ -14,6 +14,13 @@ scan without changing one bit of any result:
     adjacent-row covariance, fused (``coordination._mean_impute`` +
     ``functions.processing.covariance_blocks``).
 
+Threads (P4, ``ExecutionConfig.threads``, ``eiger2 call --threads``): with
+more than one thread, ``pair_statistic`` and ``legacy_covariance`` run their
+threaded variants, which share a kernel's CpG pairs among numba's threads in
+fixed chunks and run the serial kernel on each chunk; no float is reduced
+across threads, so the bits do not depend on the thread count. Centring
+stays serial. The self-test covers both variants of each kernel.
+
 Modes (``ExecutionConfig.fast_paths``, ``eiger2 call --fast-paths``):
 
 ``auto`` (default)
@@ -70,7 +77,14 @@ KERNELS = ("centre", "pair_statistic", "legacy_covariance")
 MODE_KERNELS = {"newer": ("centre", "pair_statistic"),
                 "legacy": ("legacy_covariance",)}
 PW_BLOCKSIZE = 128
-SELFTEST_VERSION = 1
+#: Version 2 (P1 M2): adds the threaded kernels to the self-test, and the
+#: numpy reference code to the cache key.
+SELFTEST_VERSION = 2
+#: CpG pairs per chunk of a threaded kernel. Any value gives the same bits;
+#: this one keeps each chunk's work well above numba's scheduling overhead.
+THREAD_CHUNK_PAIRS = 4096
+#: The self-test's chunk: small, so its matrices are split into many chunks.
+SELFTEST_CHUNK_PAIRS = 3
 
 
 class FastPathUnavailable(RuntimeError):
@@ -303,7 +317,18 @@ def _selftest_kernels(kernels, legacy_reference) -> dict[str, dict[str, Any]]:
                         fail("pair_statistic",
                              f"n={n} {statistic} lag={lag} required={required}: "
                              f"{why}")
-                    result["pair_statistic"]["cases"] += 1
+                    threaded = np.full(n_pairs, np.nan)
+                    kernels.pair_statistic_threaded(
+                        residuals, full, s1, s2, 0, lag, n_pairs,
+                        statistic == "correlation", required, threaded, *plan,
+                        SELFTEST_CHUNK_PAIRS,
+                    )
+                    ok, why = _same(threaded, expected)
+                    if not ok:
+                        fail("pair_statistic",
+                             f"threaded, n={n} {statistic} lag={lag} "
+                             f"required={required}: {why}")
+                    result["pair_statistic"]["cases"] += 2
 
         # legacy covariance (needs n >= 2: the reference divides by n - 1)
         if n >= 2:
@@ -320,7 +345,15 @@ def _selftest_kernels(kernels, legacy_reference) -> dict[str, dict[str, Any]]:
                     if not ok:
                         fail("legacy_covariance",
                              f"n={n} impute={impute}: {why}")
-                    result["legacy_covariance"]["cases"] += 1
+                    threaded = np.empty(n_rows - 1)
+                    kernels.legacy_covariance_threaded(
+                        x, threaded, impute, *plan, SELFTEST_CHUNK_PAIRS,
+                    )
+                    ok, why = _same(threaded, expected)
+                    if not ok:
+                        fail("legacy_covariance",
+                             f"threaded, n={n} impute={impute}: {why}")
+                    result["legacy_covariance"]["cases"] += 2
     return result
 
 
@@ -340,6 +373,25 @@ def _legacy_reference():
     return reference
 
 
+def _source_files() -> list[Path]:
+    """The kernel code and the numpy reference code the self-test compares
+    it with (``core``, ``coordination._mean_impute`` and the legacy
+    ``functions/processing``, when installed)."""
+
+    import importlib.util
+
+    package = Path(__file__).resolve().parent
+    files = [package / name for name in
+             ("_kernels.py", "fastpath.py", "core.py", "coordination.py")]
+    try:
+        spec = importlib.util.find_spec("functions.processing")
+    except (ImportError, ValueError):
+        spec = None
+    if spec is not None and spec.origin:
+        files.append(Path(spec.origin))
+    return files
+
+
 def _environment_key() -> dict[str, Any]:
     import llvmlite
     import llvmlite.binding as llvm
@@ -347,9 +399,15 @@ def _environment_key() -> dict[str, Any]:
 
     from . import __version__
 
+    # The kernels and the numpy code they are tested against: an edit to
+    # either invalidates a cached verdict (review P1 M1, nit N2).
     source = hashlib.sha256()
-    for name in ("_kernels.py", "fastpath.py"):
-        source.update((Path(__file__).resolve().parent / name).read_bytes())
+    for path in _source_files():
+        source.update(path.name.encode())
+        try:
+            source.update(path.read_bytes())
+        except OSError:
+            source.update(b"<missing>")
     try:
         cpu = llvm.get_host_cpu_name()
         features = llvm.get_host_cpu_features().flatten()
@@ -472,14 +530,24 @@ class FastPaths:
     the compiled module or ``None`` (run the numpy code). The first request
     triggers the self-test. :meth:`report` is the manifest's record: per
     kernel, whether it was used, why not, and how many times it was called.
+
+    ``threads`` > 1 runs the threaded variants of the pair kernels on that
+    many numba threads. It must not exceed numba's thread pool
+    (``NUMBA_NUM_THREADS``, fixed when numba is imported): asking for more
+    is an error, never a silent reduction.
     """
 
-    def __init__(self, mode: str = "auto", warn=None) -> None:
+    def __init__(self, mode: str = "auto", warn=None, threads: int = 1) -> None:
         if mode not in FAST_PATH_MODES:
             raise ValueError(f"fast_paths must be one of {FAST_PATH_MODES}; "
                              f"got {mode!r}")
         self.mode = mode
+        self.threads = int(threads)
+        if self.threads < 1:
+            raise ValueError(f"threads must be at least 1; got {threads}")
         self.calls = dict.fromkeys(KERNELS, 0)
+        self.threaded_calls = dict.fromkeys(KERNELS, 0)
+        self._thread_info: dict[str, Any] | None = None
         self._decided: dict[str, bool] = {}
         self._warned = False
         self._warn = warn or (lambda message: print(message, file=sys.stderr,
@@ -498,6 +566,8 @@ class FastPaths:
         for name in needed:
             self._decided[name] = not bad
         if not bad:
+            if self.threads > 1:
+                self._check_thread_pool()
             return state["kernels"]
         detail = "; ".join(f"{name}: {v['status']} ({v.get('reason', '')})"
                            for name, v in bad)
@@ -510,6 +580,34 @@ class FastPaths:
             self._warn(f"[eiger2] fast path self-test failed, using the v2.2.0 "
                        f"numpy code: {detail}")
         return None
+
+    def _check_thread_pool(self) -> None:
+        if self._thread_info is not None:
+            return
+        import numba
+
+        pool = int(numba.config.NUMBA_NUM_THREADS)
+        if self.threads > pool:
+            env = os.environ.get("NUMBA_NUM_THREADS", "unset")
+            raise ValueError(
+                f"--threads {self.threads} exceeds numba's thread pool of "
+                f"{pool} (NUMBA_NUM_THREADS={env}); set NUMBA_NUM_THREADS to "
+                f"at least {self.threads}, or ask "
+                f"for at most {pool} threads"
+            )
+        self._thread_info = {"numba_thread_pool": pool, "threading_layer": None}
+
+    def use_threads(self, name: str) -> bool:
+        """Whether kernel ``name`` should run threaded now; sets numba's
+        thread count for the calling thread when it should."""
+
+        if self.threads <= 1:
+            return False
+        import numba
+
+        numba.set_num_threads(self.threads)
+        self.threaded_calls[name] += 1
+        return True
 
     def count(self, name: str, calls: int = 1) -> None:
         self.calls[name] += calls
@@ -538,6 +636,20 @@ class FastPaths:
                 "calls": int(self.calls[name]),
             }
         record: dict[str, Any] = {"mode": self.mode, "kernels": kernels}
+        threads: dict[str, Any] = {
+            "requested": self.threads,
+            "threaded_calls": {k: int(v) for k, v in self.threaded_calls.items()},
+        }
+        if self._thread_info is not None:
+            threads.update(self._thread_info)
+            if any(self.threaded_calls.values()):
+                try:
+                    import numba
+
+                    threads["threading_layer"] = numba.threading_layer()
+                except (ImportError, ValueError):  # pragma: no cover
+                    pass
+        record["threads"] = threads
         if state:
             record["numba"] = state.get("numba")
             record["numba_cache"] = state.get("numba_cache")
@@ -617,11 +729,18 @@ class FastResiduals:
         if n_pairs:
             required = max(int(min_paired_samples),
                            int(np.ceil(min_paired_fraction * n_cols)))
-            self.kernels.pair_statistic(
-                self.values, self.full, self.s1, self.s2, 0, int(lag), n_pairs,
-                statistic == "correlation", required, out,
-                *pairwise_plan(n_cols),
-            )
+            if self.fast.use_threads("pair_statistic"):
+                self.kernels.pair_statistic_threaded(
+                    self.values, self.full, self.s1, self.s2, 0, int(lag),
+                    n_pairs, statistic == "correlation", required, out,
+                    *pairwise_plan(n_cols), THREAD_CHUNK_PAIRS,
+                )
+            else:
+                self.kernels.pair_statistic(
+                    self.values, self.full, self.s1, self.s2, 0, int(lag),
+                    n_pairs, statistic == "correlation", required, out,
+                    *pairwise_plan(n_cols),
+                )
             self.fast.count("pair_statistic")
         return out
 
@@ -633,8 +752,14 @@ def legacy_statistic(matrix: np.ndarray, impute: bool, kernels,
     matrix = np.ascontiguousarray(matrix, dtype=np.float64)
     out = np.empty(max(matrix.shape[0] - 1, 0), dtype=np.float64)
     if matrix.shape[0] >= 2:
-        kernels.legacy_covariance(matrix, out, bool(impute),
-                                  *pairwise_plan(matrix.shape[1]))
+        if fast.use_threads("legacy_covariance"):
+            kernels.legacy_covariance_threaded(
+                matrix, out, bool(impute), *pairwise_plan(matrix.shape[1]),
+                THREAD_CHUNK_PAIRS,
+            )
+        else:
+            kernels.legacy_covariance(matrix, out, bool(impute),
+                                      *pairwise_plan(matrix.shape[1]))
     fast.count("legacy_covariance")
     return out
 

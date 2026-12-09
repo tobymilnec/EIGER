@@ -63,12 +63,17 @@ __all__ = [
     "MIN_CONFIRM_SAMPLES",
     "annotate_axes",
     "axis_margin_test",
+    "axis_margin_test_batch",
     "axis_reference_points",
     "benjamini_hochberg",
     "empty_axis_columns",
     "orient_axes",
     "region_sample_means",
 ]
+
+#: Regions per batch of the axis margin test (P8). Any value gives the same
+#: results; this one bounds the batch's memory to a few megabytes.
+AXIS_BATCH_REGIONS = 4096
 
 BETA_CLAMP = (0.005, 0.995)
 """Betas are clamped here before the logit, so a 0 or a 1 stays finite."""
@@ -229,6 +234,116 @@ def _hc3_covariance(design: np.ndarray, residuals: np.ndarray, inverse: np.ndarr
     return inverse @ middle @ inverse
 
 
+def _margin_fit(
+    values: np.ndarray,
+    axis_scores: np.ndarray,
+    low: np.ndarray,
+    high: np.ndarray,
+    delta_min: float,
+) -> dict | None:
+    """Everything of :func:`axis_margin_test` before the t-distribution.
+
+    Returns ``None`` when the region cannot be tested, else the effect and
+    standard error of each axis and the ``2K`` test statistics in the order
+    (axis 0 +, axis 0 -, axis 1 +, ...); a statistic is ``None`` where the
+    standard error is not usable (raw p-value 1).
+    """
+
+    values = np.asarray(values, dtype=float)
+    scores = np.atleast_2d(np.asarray(axis_scores, dtype=float))
+    n_axes, n = scores.shape
+    if n_axes == 0 or values.size != n:
+        return None
+    if n < max(MIN_CONFIRM_SAMPLES, n_axes + 10):
+        return None
+    degrees = n - n_axes - 1
+    if degrees <= 0:
+        return None
+
+    design = np.column_stack([np.ones(n), scores.T])
+    gram = design.T @ design
+    try:
+        inverse = np.linalg.inv(gram)
+    except np.linalg.LinAlgError:
+        return None
+    if not np.all(np.isfinite(inverse)):
+        return None
+    coefficients = inverse @ (design.T @ values)
+    residuals = values - design @ coefficients
+    covariance = _hc3_covariance(design, residuals, inverse)
+
+    effects: list[float] = []
+    errors: list[float] = []
+    statistics: list[float | None] = []
+    for axis in range(n_axes):
+        eta_high = coefficients[0] + coefficients[1 + axis] * high[axis]
+        eta_low = coefficients[0] + coefficients[1 + axis] * low[axis]
+        beta_high = 1.0 / (1.0 + np.exp(-eta_high))
+        beta_low = 1.0 / (1.0 + np.exp(-eta_low))
+        effect = float(beta_high - beta_low)
+        slope_high = beta_high * (1.0 - beta_high)
+        slope_low = beta_low * (1.0 - beta_low)
+        gradient = np.zeros(n_axes + 1, dtype=float)
+        gradient[0] = slope_high - slope_low
+        gradient[1 + axis] = high[axis] * slope_high - low[axis] * slope_low
+        variance = float(gradient @ covariance @ gradient)
+        error = float(np.sqrt(variance)) if variance > 0 else 0.0
+        effects.append(effect)
+        errors.append(error)
+        for sign in (1.0, -1.0):
+            if error > 0 and np.isfinite(error):
+                statistics.append((sign * effect - delta_min) / error)
+            else:
+                statistics.append(None)
+    return {"n_axes": int(n_axes), "degrees": int(degrees), "effects": effects,
+            "errors": errors, "statistics": statistics}
+
+
+def _margin_select(fit: dict, raw_pvalues) -> dict:
+    """The reported axis of a fitted region, given the raw one-sided p-value
+    of each usable statistic (``raw_pvalues`` in the fit's order; entries of
+    unusable statistics are ignored). The critical value is added later."""
+
+    n_axes = fit["n_axes"]
+    family = 2 * n_axes
+    best: dict | None = None
+    k = 0
+    for axis in range(n_axes):
+        effect = fit["effects"][axis]
+        error = fit["errors"][axis]
+        for sign in (1.0, -1.0):
+            if fit["statistics"][k] is not None:
+                statistic = fit["statistics"][k]
+                raw = float(raw_pvalues[k])
+            else:
+                # No usable standard error is no evidence against the margin.
+                statistic, raw = float("nan"), 1.0
+            k += 1
+            corrected = float(min(1.0, family * raw))
+            if best is None or corrected < best["axis_pvalue"]:
+                best = {
+                    "axis_index": axis,
+                    "axis_direction": int(sign),
+                    "axis_effect": effect,
+                    "axis_effect_se": error,
+                    "axis_statistic": statistic,
+                    "axis_pvalue_raw": raw,
+                    "axis_pvalue": corrected,
+                }
+    assert best is not None   # n_axes >= 1 guarantees one pass
+    return best
+
+
+def _margin_finish(best: dict, fit: dict, critical: float, alpha: float) -> dict:
+    family = 2 * fit["n_axes"]
+    best["axis_effect_lower"] = best["axis_effect"] - critical * best["axis_effect_se"]
+    best["axis_effect_upper"] = best["axis_effect"] + critical * best["axis_effect_se"]
+    best["axis_n_axes"] = int(fit["n_axes"])
+    best["axis_degrees_of_freedom"] = int(fit["degrees"])
+    best["axis_interval_tail_alpha"] = float(alpha / family)
+    return best
+
+
 def axis_margin_test(
     values: np.ndarray,
     axis_scores: np.ndarray,
@@ -258,76 +373,89 @@ def axis_margin_test(
     one-sided t on ``n - K - 1`` degrees of freedom and Bonferroni-corrected
     across the ``2K`` tests. The reported axis is the one with the smallest
     corrected p-value. Returns ``None`` when the region cannot be tested.
+
+    :func:`axis_margin_test_batch` gives the same results for many regions
+    at once.
     """
 
-    values = np.asarray(values, dtype=float)
-    scores = np.atleast_2d(np.asarray(axis_scores, dtype=float))
-    n_axes, n = scores.shape
-    if n_axes == 0 or values.size != n:
+    fit = _margin_fit(values, axis_scores, low, high, delta_min)
+    if fit is None:
         return None
-    if n < max(MIN_CONFIRM_SAMPLES, n_axes + 10):
-        return None
-    degrees = n - n_axes - 1
-    if degrees <= 0:
-        return None
-
-    design = np.column_stack([np.ones(n), scores.T])
-    gram = design.T @ design
-    try:
-        inverse = np.linalg.inv(gram)
-    except np.linalg.LinAlgError:
-        return None
-    if not np.all(np.isfinite(inverse)):
-        return None
-    coefficients = inverse @ (design.T @ values)
-    residuals = values - design @ coefficients
-    covariance = _hc3_covariance(design, residuals, inverse)
-
-    family = 2 * n_axes
-    best: dict | None = None
-    for axis in range(n_axes):
-        eta_high = coefficients[0] + coefficients[1 + axis] * high[axis]
-        eta_low = coefficients[0] + coefficients[1 + axis] * low[axis]
-        beta_high = 1.0 / (1.0 + np.exp(-eta_high))
-        beta_low = 1.0 / (1.0 + np.exp(-eta_low))
-        effect = float(beta_high - beta_low)
-        slope_high = beta_high * (1.0 - beta_high)
-        slope_low = beta_low * (1.0 - beta_low)
-        gradient = np.zeros(n_axes + 1, dtype=float)
-        gradient[0] = slope_high - slope_low
-        gradient[1 + axis] = high[axis] * slope_high - low[axis] * slope_low
-        variance = float(gradient @ covariance @ gradient)
-        error = float(np.sqrt(variance)) if variance > 0 else 0.0
-        for sign in (1.0, -1.0):
-            if error > 0 and np.isfinite(error):
-                statistic = (sign * effect - delta_min) / error
-                raw = float(stats.t.sf(statistic, degrees))
-            else:
-                # No usable standard error is no evidence against the margin.
-                statistic, raw = float("nan"), 1.0
-            corrected = float(min(1.0, family * raw))
-            if best is None or corrected < best["axis_pvalue"]:
-                best = {
-                    "axis_index": axis,
-                    "axis_direction": int(sign),
-                    "axis_effect": effect,
-                    "axis_effect_se": error,
-                    "axis_statistic": statistic,
-                    "axis_pvalue_raw": raw,
-                    "axis_pvalue": corrected,
-                }
-    if best is None:  # pragma: no cover - n_axes >= 1 guarantees one pass
-        return None
+    raw = [float(stats.t.sf(statistic, fit["degrees"])) if statistic is not None
+           else None for statistic in fit["statistics"]]
+    best = _margin_select(fit, raw)
+    family = 2 * fit["n_axes"]
     critical = (
-        float(stats.t.ppf(1.0 - alpha / family, degrees))
+        float(stats.t.ppf(1.0 - alpha / family, fit["degrees"]))
         if best["axis_effect_se"] > 0 else float("nan")
     )
-    best["axis_effect_lower"] = best["axis_effect"] - critical * best["axis_effect_se"]
-    best["axis_effect_upper"] = best["axis_effect"] + critical * best["axis_effect_se"]
-    best["axis_n_axes"] = int(n_axes)
-    best["axis_degrees_of_freedom"] = int(degrees)
-    best["axis_interval_tail_alpha"] = float(alpha / family)
-    return best
+    return _margin_finish(best, fit, critical, alpha)
+
+
+def axis_margin_test_batch(
+    cases,
+    low: np.ndarray,
+    high: np.ndarray,
+    *,
+    delta_min: float = DELTA_MIN,
+    alpha: float = AXIS_INTERVAL_ALPHA,
+) -> list[dict | None]:
+    """:func:`axis_margin_test` of many regions, with the same results (P8).
+
+    ``cases`` yields ``(values, axis_scores)`` per region. Each region is
+    fitted exactly as :func:`axis_margin_test` fits it; the t-distribution
+    tail areas and quantiles of the whole batch are then evaluated in one
+    vectorised call each (``scipy.stats.t.sf`` and ``t.ppf`` are elementwise
+    ufuncs, so every element has the bits of the scalar call) instead of
+    ``2K + 1`` scalar calls per region, which dominated the axis step.
+    """
+
+    fits = [_margin_fit(values, scores, low, high, delta_min)
+            for values, scores in cases]
+    x: list[float] = []
+    df: list[int] = []
+    for fit in fits:
+        if fit is not None:
+            for statistic in fit["statistics"]:
+                if statistic is not None:
+                    x.append(statistic)
+                    df.append(fit["degrees"])
+    raw_flat = (stats.t.sf(np.asarray(x, dtype=float), np.asarray(df, dtype=np.int64))
+                if x else np.empty(0))
+    results: list[dict | None] = []
+    pending: list[tuple[int, dict, dict]] = []     # (result index, best, fit)
+    q: list[float] = []
+    q_df: list[int] = []
+    position = 0
+    for fit in fits:
+        if fit is None:
+            results.append(None)
+            continue
+        raw: list[float | None] = []
+        for statistic in fit["statistics"]:
+            if statistic is not None:
+                raw.append(raw_flat[position])
+                position += 1
+            else:
+                raw.append(None)
+        best = _margin_select(fit, raw)
+        if best["axis_effect_se"] > 0:
+            q.append(1.0 - alpha / (2 * fit["n_axes"]))
+            q_df.append(fit["degrees"])
+        pending.append((len(results), best, fit))
+        results.append(None)
+    critical_flat = (stats.t.ppf(np.asarray(q, dtype=float),
+                                 np.asarray(q_df, dtype=np.int64))
+                     if q else np.empty(0))
+    k = 0
+    for index, best, fit in pending:
+        if best["axis_effect_se"] > 0:
+            critical = float(critical_flat[k])
+            k += 1
+        else:
+            critical = float("nan")
+        results[index] = _margin_finish(best, fit, critical, alpha)
+    return results
 
 
 def benjamini_hochberg(pvalues: np.ndarray) -> np.ndarray:
@@ -491,6 +619,27 @@ def annotate_axes(
     raw_pvalue = np.full(n, np.nan)
     axis_index = np.full(n, -1, dtype=np.int64)
     status = columns["axis_status"]
+    # P8: regions are tested in batches (axis_margin_test_batch); the
+    # results are those of one axis_margin_test call per region.
+    batch: list[tuple[int, np.ndarray, np.ndarray]] = []
+
+    def test_batch() -> None:
+        margins = axis_margin_test_batch(
+            ((values, axes[:, tested]) for _p, values, tested in batch), low, high,
+        )
+        for (position, _v, _t), margin in zip(batch, margins, strict=True):
+            if margin is None:
+                status[position] = "fit_failed"
+                continue
+            status[position] = "estimated"
+            axis_index[position] = int(margin["axis_index"])
+            columns["axis_effect"][position] = margin["axis_effect"]
+            columns["axis_effect_se"][position] = margin["axis_effect_se"]
+            columns["axis_effect_lower"][position] = margin["axis_effect_lower"]
+            columns["axis_effect_upper"][position] = margin["axis_effect_upper"]
+            raw_pvalue[position] = margin["axis_pvalue"]
+        batch.clear()
+
     for position, (first, last) in enumerate(regions):
         first, last = int(first), int(last)
         # A row slice, so a float32 matrix is never converted whole per region.
@@ -501,17 +650,11 @@ def annotate_axes(
         if values.size < max(MIN_CONFIRM_SAMPLES, n_axes + 10):
             status[position] = "insufficient_samples"
             continue
-        margin = axis_margin_test(values, axes[:, tested], low, high)
-        if margin is None:
-            status[position] = "fit_failed"
-            continue
-        status[position] = "estimated"
-        axis_index[position] = int(margin["axis_index"])
-        columns["axis_effect"][position] = margin["axis_effect"]
-        columns["axis_effect_se"][position] = margin["axis_effect_se"]
-        columns["axis_effect_lower"][position] = margin["axis_effect_lower"]
-        columns["axis_effect_upper"][position] = margin["axis_effect_upper"]
-        raw_pvalue[position] = margin["axis_pvalue"]
+        batch.append((position, values, tested))
+        if len(batch) >= AXIS_BATCH_REGIONS:
+            test_batch()
+    if batch:
+        test_batch()
 
     columns["axis_n_axes"] = pd.array([n_axes] * n, dtype="Int64")
     columns["axis_n_samples_tested"] = pd.array(tested_counts, dtype="Int64")

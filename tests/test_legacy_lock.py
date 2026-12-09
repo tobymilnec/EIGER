@@ -12,8 +12,10 @@ golden datasets only and must match ``INPUTS.sha256``; if they do not, the
 failure says "fixture inputs changed (not legacy drift)" and the identity test
 does not run.
 
-Every comparison runs twice, with ``--fast-paths off`` (the numpy code) and
-``--fast-paths require`` (the compiled kernels, P1 M1), as fail-safe 10 asks.
+Every comparison runs with ``--fast-paths off`` (the numpy code) and
+``--fast-paths require`` (the compiled kernels, P1 M1), as fail-safe 10 asks,
+and once more with ``--fast-paths require --threads 4`` (the threaded kernel,
+P1 M2).
 
 The golden files are FROZEN: nobody regenerates them to make this test pass.
 A failure is a stop for the author, whatever the cause.
@@ -76,8 +78,32 @@ def test_fixture_inputs_match_inputs_sha256(golden_inputs):
     assert not problems, INPUTS_CHANGED + "\n" + "\n".join(problems)
 
 
-#: ``--fast-paths`` modes every comparison runs under (fail-safe 10).
-FAST_PATHS = ("off", "require")
+#: ``--fast-paths`` modes every comparison runs under (fail-safe 10), plus
+#: the threaded kernel (P1 M2).
+FAST_PATHS = ("off", "require", "require-threads")
+LOCK_THREADS = 4
+
+
+def _fast_args(fast: str) -> tuple[tuple[str, ...], dict[str, str]]:
+    """Command-line options and environment of one fast-path setting."""
+    if fast == "require-threads":
+        return (("--fast-paths", "require", "--threads", str(LOCK_THREADS)),
+                {"NUMBA_NUM_THREADS": str(LOCK_THREADS)})
+    return ("--fast-paths", fast), {}
+
+
+def _check_kernel(manifest: dict, fast: str) -> list[str]:
+    record = manifest["reproducibility"]["fast_paths"]
+    kernel = record["kernels"]["legacy_covariance"]
+    problems = []
+    if kernel["used"] is not (fast != "off"):
+        problems.append(f"legacy kernel used={kernel['used']} under {fast}")
+    threaded = record["threads"]["threaded_calls"]["legacy_covariance"]
+    expected = kernel["calls"] if fast == "require-threads" else 0
+    if threaded != expected:
+        problems.append(f"{threaded} threaded of {kernel['calls']} legacy calls "
+                        f"under {fast}")
+    return problems
 
 
 @pytest.fixture(scope="module", params=FAST_PATHS)
@@ -95,6 +121,7 @@ def candidate_runs(golden_inputs, request):
     runs = tmp / f"runs-fast-{fast}"
     runs.mkdir()
     pythonpath = str(ROOT / "Python")
+    fast_args, fast_env = _fast_args(fast)
 
     def job(dv):
         d, v = dv
@@ -102,9 +129,10 @@ def candidate_runs(golden_inputs, request):
             sys.executable,
             data,
             d,
-            (*lg.VARIANTS[v][1], "--fast-paths", fast),
+            (*lg.VARIANTS[v][1], *fast_args),
             runs / f"{d}__{v}",
             pythonpath,
+            extra_env=fast_env,
         )
 
     with cf.ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as ex:
@@ -156,11 +184,8 @@ def test_legacy_identical_to_v220_golden(candidate_runs):
                 diffs.append(f"{name}/{f}: bytes differ")
         manifest = runs / name / "run_manifest.json"
         if codes[name] == 0 and manifest.exists():
-            kernel = json.loads(manifest.read_text())["reproducibility"][
-                "fast_paths"]["kernels"]["legacy_covariance"]
-            if kernel["used"] is not (fast == "require"):
-                diffs.append(f"{name}: legacy kernel used={kernel['used']} under "
-                             f"--fast-paths {fast}")
+            diffs += [f"{name}: {p}" for p in
+                      _check_kernel(json.loads(manifest.read_text()), fast)]
             ran += 1
     assert not diffs, (f"LEGACY DRIFT, --fast-paths {fast} (stop for the author):\n"
                        + "\n".join(diffs))
@@ -274,11 +299,11 @@ def test_legacy_chr21_identical_to_v220_golden(variant, fast, tmp_path):
         str(out),
         *CHR21_BASE,
         *CHR21_VARIANTS[variant],
-        "--fast-paths",
-        fast,
+        *_fast_args(fast)[0],
     ]
     r = subprocess.run(
-        cmd, capture_output=True, text=True, env=lg.clean_env(str(ROOT / "Python"))
+        cmd, capture_output=True, text=True,
+        env=lg.clean_env(str(ROOT / "Python"), extra=_fast_args(fast)[1]),
     )
     assert r.returncode == 0, r.stderr[-2000:]
     for f in lg.FILES:
@@ -286,6 +311,6 @@ def test_legacy_chr21_identical_to_v220_golden(variant, fast, tmp_path):
             f"LEGACY DRIFT chr21 {variant}/{f} fast-paths {fast} "
             "(stop for the author)"
         )
-    kernel = json.loads((out / "run_manifest.json").read_text())[
-        "reproducibility"]["fast_paths"]["kernels"]["legacy_covariance"]
-    assert kernel["used"] is (fast == "require"), kernel
+    problems = _check_kernel(json.loads((out / "run_manifest.json").read_text()),
+                             fast)
+    assert not problems, problems

@@ -17,9 +17,11 @@ code) or ``"require"`` (stop if a kernel cannot be used).
 permutation is produced chromosome by chromosome instead of into a second
 copy of the matrix, and the axis step and the scans work in row blocks
 (P1, P2, P6). ``low_memory=False`` restores v2.2.0's memory use.
-Every run is still serial: ``threads`` and ``workers`` must be 1 until they
-arrive later in 2.3.1; asking for more is an error rather than a silent
-no-op.
+``threads`` (2.3.1, P4) shares the CpG pairs of the compiled pair kernels
+among that many numba threads; the bits do not depend on it. It needs the
+compiled kernels, so ``threads > 1`` with ``fast_paths="off"`` is an error
+rather than a silent no-op. ``workers`` must still be 1 until worker
+processes arrive later in 2.3.1.
 """
 
 from __future__ import annotations
@@ -48,7 +50,8 @@ def _is_int(value) -> bool:
 class ExecutionConfig:
     """Execution settings of one run; none of them changes a result.
 
-    ``threads``     threads inside one scan. Must be 1 in 2.3.0.
+    ``threads``     numba threads inside one scan (the pair kernels only).
+                    More than 1 needs ``fast_paths`` ``auto`` or ``require``.
     ``workers``     worker processes for the permutation scans. Must be 1.
     ``fast_paths``  ``"auto"`` (default), ``"off"`` (the v2.2.0 numpy
                     code) or ``"require"``; see :mod:`eiger2.fastpath`.
@@ -73,16 +76,22 @@ class ExecutionConfig:
                 raise ValueError(f"{name} must be an integer; got {value!r}")
             if value < 1:
                 raise ValueError(f"{name} must be at least 1; got {value}")
-            if value != 1:
-                raise ValueError(
-                    f"{name}={value} is not available yet: {name} > 1 is "
-                    f"available in {_LATER}. EIGER 2.3.0 runs serially "
-                    f"({name}=1)."
-                )
+        if self.workers != 1:
+            raise ValueError(
+                f"workers={self.workers} is not available yet: worker "
+                f"processes arrive later in {_LATER}; use threads instead "
+                "(workers=1)."
+            )
         if self.fast_paths not in FAST_PATH_MODES:
             raise ValueError(
                 f"fast_paths must be one of {FAST_PATH_MODES}; got "
                 f"{self.fast_paths!r}"
+            )
+        if self.threads > 1 and self.fast_paths == "off":
+            raise ValueError(
+                f"threads={self.threads} needs the compiled kernels: the "
+                "numpy code (fast_paths='off') runs on one thread. Use "
+                "fast_paths='auto' or 'require', or threads=1."
             )
         if not isinstance(self.low_memory, (bool, np.bool_)):
             raise ValueError(f"low_memory must be True or False; got "

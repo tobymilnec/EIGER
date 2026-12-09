@@ -21,9 +21,11 @@ replaces:
 * numba's own ``np.mean`` and ``np.sum`` (used by ``functions/processing``'s
   ``_cov2``, the legacy statistic) are sequential loops starting at ``0.0``.
 
-Nothing here runs in parallel and nothing reduces floats across threads.
-:func:`eiger2.fastpath` self-tests each kernel against the numpy code before
-a run uses it.
+The ``*_threaded`` kernels (P4, ``--threads``) share a kernel's CpG pairs
+among numba's threads and nothing else: each chunk of pairs runs the serial
+kernel and writes only its own outputs, so no float is reduced across
+threads. :func:`eiger2.fastpath` self-tests each kernel, serial and
+threaded, against the numpy code before a run uses it.
 """
 
 from __future__ import annotations
@@ -372,3 +374,47 @@ def legacy_covariance(x, out, impute, plan_lo, plan_n, plan_ops):
         previous = current
         current = swap
         previous_mean = current_mean
+
+
+# --------------------------------------------------------------------------
+# threads inside a scan (P4): prange over CpG pairs only
+# --------------------------------------------------------------------------
+#
+# Each threaded kernel splits its CpG pairs into fixed chunks of ``chunk``
+# pairs and runs the serial kernel above, unchanged, on every chunk. A pair's
+# value depends only on its own two rows, and each chunk writes only its own
+# slice of ``out``, so no floating-point value is combined across iterations
+# or threads: the bits are those of the serial kernel whatever the thread
+# count, the chunk size or the scheduling order.
+
+_JIT_PARALLEL = {**_JIT, "parallel": True}
+
+
+@nb.njit(**_JIT_PARALLEL)
+def pair_statistic_threaded(res, full, s1, s2, a0, b0, n_pairs, correlation,
+                            required, out, plan_lo, plan_n, plan_ops, chunk):
+    """:func:`pair_statistic` with its pairs shared among numba's threads."""
+
+    n_chunks = (n_pairs + chunk - 1) // chunk
+    for c in nb.prange(n_chunks):
+        lo = c * chunk
+        hi = min(lo + chunk, n_pairs)
+        pair_statistic(res, full, s1, s2, a0 + lo, b0 + lo, hi - lo,
+                       correlation, required, out[lo:hi],
+                       plan_lo, plan_n, plan_ops)
+
+
+@nb.njit(**_JIT_PARALLEL)
+def legacy_covariance_threaded(x, out, impute, plan_lo, plan_n, plan_ops, chunk):
+    """:func:`legacy_covariance` with its adjacent-row pairs shared among
+    numba's threads: the chunk of edges ``lo:hi`` reads rows ``lo:hi + 1``.
+    Imputation is row-local, so a row read by two chunks is imputed the same
+    way in both."""
+
+    n_edges = x.shape[0] - 1
+    n_chunks = (n_edges + chunk - 1) // chunk
+    for c in nb.prange(n_chunks):
+        lo = c * chunk
+        hi = min(lo + chunk, n_edges)
+        legacy_covariance(x[lo:hi + 1], out[lo:hi], impute,
+                          plan_lo, plan_n, plan_ops)

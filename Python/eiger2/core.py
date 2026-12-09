@@ -1333,6 +1333,12 @@ def segment(
 
     Returns an ``(n_regions, 2)`` array of inclusive CpG index bounds. A run of
     ``E`` passing edges spans ``E + 1`` CpGs; ``min_cpgs`` counts CpGs.
+
+    A run starts at a passing edge and absorbs the next passing edge when the
+    edges between them are all eligible and at most ``max_gap_edges`` in
+    number (adjacent passing edges always join); it ends at its last passing
+    edge. Computed on the passing edges with array operations (P8); the
+    result is that of v2.2.0's edge-by-edge loop, element for element.
     """
 
     statistic = np.asarray(statistic, dtype=float)
@@ -1344,32 +1350,25 @@ def segment(
         raise ValueError("threshold must be a scalar or match statistic's shape")
     passing = np.isfinite(statistic) & (statistic >= threshold_arr) & eligible
 
-    regions: list[tuple[int, int]] = []
-    index = 0
-    n_edges = passing.size
-    while index < n_edges:
-        if not passing[index]:
-            index += 1
-            continue
-        start = index
-        end = index
-        cursor = index + 1
-        gap = 0
-        while cursor < n_edges:
-            if passing[cursor]:
-                end = cursor
-                gap = 0
-            elif eligible[cursor] and gap < max_gap_edges:
-                gap += 1
-            else:
-                break
-            cursor += 1
-        if (end - start + 2) >= min_cpgs:
-            regions.append((start, end + 1))
-        index = max(end + 1, start + 1)
-    if not regions:
+    hits = np.flatnonzero(passing)
+    if hits.size == 0:
         return np.empty((0, 2), dtype=int)
-    return np.asarray(regions, dtype=int)
+    gaps = np.diff(hits) - 1                 # non-passing edges between hits
+    allowed = max(int(max_gap_edges), 0)
+    if allowed:
+        # ineligible edges strictly between consecutive hits
+        ineligible = np.concatenate(([0], np.cumsum(~eligible, dtype=np.int64)))
+        blocked = ineligible[hits[1:]] - ineligible[hits[:-1] + 1]
+        joins = (gaps <= allowed) & (blocked == 0)
+    else:
+        joins = gaps == 0
+    breaks = np.flatnonzero(~joins)
+    starts = hits[np.concatenate(([0], breaks + 1))]
+    ends = hits[np.concatenate((breaks, [hits.size - 1]))]
+    keep = (ends - starts + 2) >= min_cpgs
+    if not keep.any():
+        return np.empty((0, 2), dtype=int)
+    return np.column_stack((starts[keep], ends[keep] + 1)).astype(int, copy=False)
 
 
 def region_area(

@@ -229,8 +229,9 @@ One row per candidate region, in genomic order. `NA` marks a missing value.
     q-value;
   * `axis`: mode, number of axes, status counts, reference points;
   * `timing` and `peak_rss_mb`;
-  * `execution`: how the run executed: `threads`, `workers` and `fast_paths`
-    (always 1, 1 and `off` in this version), `temp_dir`, the process CPU time
+  * `execution`: how the run executed: `threads` (`--threads`), `workers`
+    (always 1 in this version) and `fast_paths` (`--fast-paths`), `temp_dir`,
+    `low_memory`, the process CPU time
     (`cpu_seconds`), the BLAS library numpy was built with and the BLAS thread
     count where it can be detected (`blas`; with the thread environment
     variables that were set), and the versions of Python, numpy, pandas,
@@ -250,8 +251,10 @@ One row per candidate region, in genomic order. `NA` marks a missing value.
     numpy reproduces frozen digests of every random stream EIGER draws, as
     numpy 2.4.6 does (`constraints/benchmark-2026.txt`). `false` means results
     from this environment may not be byte-comparable with the reference
-    runs. `fast_paths` lists the self-test status of every fast path; it is
-    empty, because this version has none.
+    runs. `fast_paths` records the mode, and per compiled kernel its
+    self-test status, whether it was used and how often it was called;
+    `fast_paths.threads` records the threads requested, numba's thread pool
+    and threading layer, and how many kernel calls ran threaded.
 
 `execution`, `memory`, `reproducibility` and `mode` describe the run, not its
 results: `tools/compare_runs.py`, which defines identical results, ignores
@@ -547,8 +550,12 @@ fixed set of regions given as inclusive CpG row ranges.
 `ExecutionConfig` (`threads`, `workers`, `fast_paths`, `temp_dir`,
 `low_memory`) says how a run executes and never changes a result; it is
 recorded in the manifest's `execution` block, not in the configuration. In
-this version `threads` and `workers` must be 1 and `fast_paths` must be
-`"off"`; anything else is refused with a pointer to 2.3.1.
+this version `workers` must be 1. `fast_paths` is `"auto"` (default),
+`"off"` or `"require"`. `threads` (default 1) shares the compiled pair
+kernels' CpG pairs among that many numba threads; the results are the same
+at every thread count. More than one thread needs the compiled kernels
+(`fast_paths` not `"off"`) and at most `NUMBA_NUM_THREADS` threads (numba's
+default is the number of cores); either mistake is refused, not ignored.
 `low_memory=False` turns off the memory savings described under
 [Runtime and memory](#runtime-and-memory) and uses v2.2.0's whole-matrix
 buffers; the results are identical either way. The API manifest records `inputs.samples`
