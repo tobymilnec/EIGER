@@ -1353,7 +1353,12 @@ def build_parser() -> argparse.ArgumentParser:
                           "analysed matrix, written only when the input is not "
                           "already a memory-mappable .npy in the analysed "
                           "order and precision (default: the system temporary "
-                          "directory); deleted at the end")
+                          "directory); deleted at the end, also after "
+                          "Ctrl-C or SIGTERM (Slurm time limit, scancel). "
+                          "After SIGKILL (kill -9, an out-of-memory kill) the "
+                          "workers stop within about a second, but the "
+                          "eiger2-workers-* folder stays: in a batch job, "
+                          "use job-local scratch")
     run.add_argument("--no-pipeline", dest="pipeline", action="store_false",
                      help="draw each permutation only when its scan starts, "
                           "instead of on a second thread while the previous "

@@ -423,6 +423,20 @@ budget (min(48 GiB, 90 % of the job's cgroup limit, 75 % of RAM) minus
 6 GiB) and a measured estimate of a worker's peak. Every choice is
 recorded in the manifest's `execution.resolved`.
 
+With `--fast-paths auto` (the default), a run that cannot use a compiled
+kernel (numba not installed, or a failed self-test) runs the numpy code,
+with the same results, and prints one `[eiger2] warning` line. If
+`--threads N` was asked for, the line says the threads are not used, and the
+manifest records `threads.effective: 1`. A worker process that falls back
+on its own is counted per kernel in `reproducibility.fast_paths`
+(`scans_without_kernel`, and `worker_fallback: true`), and the main process
+prints one warning line. Use `--fast-paths require` to stop instead.
+
+Ctrl-C or SIGTERM (a Slurm time limit, `scancel`) stops the workers and
+removes the temporary files before the run exits. After SIGKILL the workers
+stop within about a second, but the `eiger2-workers-*` folder in
+`--temp-dir` stays. In a batch job, point `--temp-dir` at job-local scratch.
+
 ## Annotating regions with groups (`eiger2 annotate`)
 
 EIGER calls regions without labels. `eiger2 annotate` attaches labels

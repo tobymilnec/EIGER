@@ -52,6 +52,21 @@ environment, with the compiled kernels on or off.
   they were chosen, and a digest of the recorded generator states
   (`execution.resolved`).
 
+### Fixed (P1 M3 review, Adversary findings 1-3; no result changes)
+
+- `--fast-paths auto` now warns (one stderr line) whenever a needed kernel
+  is not used, including when numba is not installed. With `--threads N > 1`
+  the line says that the threads are not used, the progress line no longer
+  claims them, and the manifest records `threads.effective`.
+- A worker process that falls back to the numpy code is now recorded in
+  `reproducibility.fast_paths` (per kernel `scans_without_kernel`, and
+  `worker_fallback`) and warned about by the main process, not only counted
+  in `execution.resolved.worker_run.fast_path_decision_differs`.
+- SIGTERM to the main process of a `--workers` run now stops the workers and
+  removes the temporary matrix copy, then exits with the SIGTERM status.
+  Workers also end on their own within about a second when the main process
+  dies for any other reason, SIGKILL included.
+
 ### Changed
 
 - Faster, same results: candidate regions are segmented with array

@@ -303,7 +303,8 @@ def test_off_never_loads_the_kernels(monkeypatch):
     assert fast.for_kind("newer") is None and fast.for_kind("legacy") is None
     kernels = fast.report()["kernels"]
     assert all(v == {"used": False, "reason": "fast_paths=off",
-                     "selftest": "not_run", "calls": 0} for v in kernels.values())
+                     "selftest": "not_run", "calls": 0,
+                     "scans_without_kernel": 0} for v in kernels.values())
 
 
 def test_require_stops_when_a_kernel_failed_its_selftest(monkeypatch):
@@ -331,11 +332,19 @@ def test_auto_falls_back_with_one_warning_and_a_manifest_reason(monkeypatch):
     assert record["legacy_covariance"]["reason"] == "not needed by this run"
 
 
-def test_auto_without_numba_is_quiet(monkeypatch):
+def test_auto_without_numba_warns_once(monkeypatch):
+    # P1 M3 fix (Adversary finding 2; author decision 2026-12-09): before
+    # the fix this test asserted silence ("..._is_quiet"). ``auto`` must now
+    # warn once for any status but "passed", "unavailable" included.
     _fake_state(monkeypatch, "unavailable", "numba is not importable")
     warnings = []
-    assert fastpath.FastPaths("auto", warn=warnings.append).for_kind("legacy") is None
-    assert warnings == []
+    fast = fastpath.FastPaths("auto", warn=warnings.append)
+    assert fast.for_kind("legacy") is None
+    assert fast.for_kind("legacy") is None
+    assert len(warnings) == 1
+    assert "unavailable (numba is not importable)" in warnings[0]
+    assert "--threads" not in warnings[0]
+    assert fast.report()["threads"]["effective"] == 1
 
 
 def test_unknown_mode_is_rejected():

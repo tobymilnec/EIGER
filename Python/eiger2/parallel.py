@@ -36,6 +36,14 @@ temporary ``.npy`` in ``ExecutionConfig.temp_dir``, deleted at the end), and
 run with BLAS limited to one thread (no scan calls BLAS; this only avoids
 oversubscription).
 
+Clean-up (P1 M3 fix, Adversary finding 3): any error, Ctrl-C, or a SIGTERM
+to the parent (a Slurm time limit, ``scancel``) terminates the workers,
+shuts the pool down and removes the temporary folder; after a SIGTERM the
+parent then ends with the SIGTERM status (:class:`_SigtermCleanup`). Each
+worker runs a watchdog thread that ends it about a second after its parent
+is gone for any reason, SIGKILL included; only then is the temporary folder
+left behind.
+
 ``auto`` counts: the CPUs come from ``SLURM_CPUS_PER_TASK`` inside a Slurm
 job, else the CPU affinity mask, else the physical cores. The memory budget
 is ``min(48 GiB, 0.9 x the cgroup memory limit, 0.75 x physical memory)``
@@ -423,12 +431,40 @@ def _process_peak_mb() -> float | None:
     return status.get("VmHWM") if status else None
 
 
+#: Seconds between the worker watchdog's checks that the parent is alive.
+WATCHDOG_INTERVAL_S = 1.0
+#: Exit status of a worker whose parent has gone.
+ORPHAN_EXIT_STATUS = 75
+
+
+def _parent_watchdog(parent_pid: int, interval: float = WATCHDOG_INTERVAL_S) -> None:
+    """End this worker when its parent is gone (any cause, SIGKILL included).
+
+    A daemon thread compares ``os.getppid()`` with the parent's pid about once
+    a second; a re-parented worker exits at once without clean-up (the
+    kernels release the GIL, so the thread runs during a scan too).
+    """
+
+    import threading
+
+    def watch() -> None:
+        while True:
+            time.sleep(interval)
+            if os.getppid() != parent_pid:
+                os._exit(ORPHAN_EXIT_STATUS)
+
+    threading.Thread(target=watch, name="eiger2-parent-watchdog",
+                     daemon=True).start()
+
+
 def _init_worker(spec: dict) -> None:
     """Open the shared matrix and rebuild the job (once per worker)."""
 
     from .coordination import PermutationJob, ScanGeometry
     from .fastpath import FastPaths
 
+    if spec.get("parent_pid"):
+        _parent_watchdog(int(spec["parent_pid"]))
     _apply_tunables(spec["tunables"])
     matrix = spec["matrix"]
     base = np.memmap(matrix["path"], dtype=np.dtype(matrix["dtype"]), mode="r",
@@ -440,7 +476,11 @@ def _init_worker(spec: dict) -> None:
             value.setflags(write=False)
     geometry = ScanGeometry(frame)
     geometry._cache = cache
-    fast = (FastPaths(spec["fast_mode"], threads=spec["threads"])
+    # The worker's own fallback line is not printed: each scan's decision
+    # and verdict go back to the parent, which records them in the manifest
+    # and prints one warning line for the run (P1 M3 fix, finding 1).
+    fast = (FastPaths(spec["fast_mode"], threads=spec["threads"],
+                      warn=lambda _message: None)
             if spec["fast_mode"] is not None else None)
     _WORKER["job"] = PermutationJob(
         base=base, frame=frame, profile=spec["profile"], config=spec["config"],
@@ -500,6 +540,13 @@ def _scan_task(b: int, state: dict) -> dict:
         reply["threaded_calls"] = {k: v - threaded.get(k, 0)
                                    for k, v in fast.threaded_calls.items()}
         reply["kernels_decided"] = dict(fast._decided)
+        from .fastpath import _STATE
+
+        selftest = _STATE.get("selftest") or {}
+        reply["kernel_verdicts"] = {
+            name: {"status": (selftest.get(name) or {}).get("status", "not_run"),
+                   "reason": (selftest.get(name) or {}).get("reason", "")}
+            for name in fast._decided}
     return reply
 
 
@@ -544,6 +591,84 @@ class _BlasOneThread:
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
+
+
+class _Terminated(BaseException):
+    """SIGTERM reached the parent while its workers ran."""
+
+
+class _SigtermCleanup:
+    """SIGTERM handling for the duration of a worker run (P1 M3 fix, F3).
+
+    Python's default SIGTERM action ends the process without running
+    ``finally`` blocks, which orphaned the workers and left the temporary
+    matrix copy behind. While the run is inside this context, SIGTERM raises
+    :class:`_Terminated` in the main thread, so the run's own clean-up runs
+    (terminate the workers, shut the pool down, remove the temporary folder);
+    on leaving, the previous handler is restored and, if SIGTERM arrived, the
+    signal is sent again so the process ends with the SIGTERM status (-15,
+    143 from a shell) under the default action. A SIGTERM that arrives while
+    clean-up is already running is held until clean-up ends.
+
+    Nothing is installed when the run is not on the main thread
+    (``signal.signal`` cannot be called there) or when SIGTERM is ignored;
+    ``record["sigterm_handler"]`` says which.
+    """
+
+    def __init__(self, record: dict) -> None:
+        self.record = record
+        self.installed = False
+        self.received = False
+        self.cleaning = False
+        self.previous = None
+
+    def __enter__(self):
+        import signal
+        import threading
+
+        if threading.current_thread() is not threading.main_thread():
+            self.record["sigterm_handler"] = "not installed: not the main thread"
+            return self
+        previous = signal.getsignal(signal.SIGTERM)
+        if previous == signal.SIG_IGN:
+            self.record["sigterm_handler"] = "not installed: SIGTERM is ignored"
+            return self
+        self.previous = previous
+        signal.signal(signal.SIGTERM, self._handle)
+        self.installed = True
+        self.record["sigterm_handler"] = "installed"
+        return self
+
+    def _handle(self, _signum, _frame) -> None:
+        if self.received:
+            return
+        self.received = True
+        if not self.cleaning:
+            raise _Terminated()
+
+    def __exit__(self, _type, _value, _trace):
+        import signal
+
+        if not self.installed:
+            return False
+        previous = signal.SIG_DFL if self.previous is None else self.previous
+        signal.signal(signal.SIGTERM, previous)
+        self.installed = False
+        if self.received:
+            self.record["terminated_by"] = "SIGTERM"
+            os.kill(os.getpid(), signal.SIGTERM)
+            # Only reached when the previous handler is a Python function
+            # that returned: the run still must not go on.
+            from .coordination import PermutationScanError
+
+            raise PermutationScanError(
+                "the permutation scans were stopped by SIGTERM; no FDR is "
+                "reported for an incomplete set of permutation scans")
+        return False
+
+
+#: Seconds the parent waits for a result before checking for signals again.
+_DRAIN_POLL_S = 0.5
 
 
 def run_in_workers(job, *, workers: int, execution, say, resolved: dict):
@@ -603,54 +728,72 @@ def run_in_workers(job, *, workers: int, execution, say, resolved: dict):
             results[b] = reply
             progress.done(len(results), reply["row"]["n_regions"])
 
-    try:
-        spec = {
-            "matrix": _share_matrix(job.base, tmp, info),
-            "frame_path": os.fspath(tmp / "frame.pickle"),
-            "profile": job.profile, "config": job.config,
-            "fast_mode": job.fast.mode if job.fast is not None else None,
-            "threads": job.fast.threads if job.fast is not None else 1,
-            "low_memory": job.low_memory, "lazy": job.lazy,
-            "all_observed": job.all_observed,
-            "pipeline": bool(execution.pipeline),
-            "tunables": _tunables(),
-        }
-        job.geometry.blocks()
-        with open(spec["frame_path"], "wb") as handle:
-            pickle.dump((job.frame, dict(job.geometry._cache)), handle,
-                        protocol=pickle.HIGHEST_PROTOCOL)
-        say(f"permutations: {workers} worker processes (spawn), "
-            f"{spec['threads']} thread(s) each; matrix shared as "
-            f"{info['matrix_shared_as']}")
-        context = multiprocessing.get_context("spawn")
-        with _BlasOneThread():
-            executor = ProcessPoolExecutor(max_workers=workers, mp_context=context,
-                                           initializer=_init_worker,
-                                           initargs=(spec,))
-            rng = np.random.default_rng(job.config.permutation_seed)
-            t0 = time.perf_counter()
-            for b in range(1, b_total + 1):
+    guard = _SigtermCleanup(info)
+    with guard:
+        try:
+            spec = {
+                "matrix": _share_matrix(job.base, tmp, info),
+                "frame_path": os.fspath(tmp / "frame.pickle"),
+                "profile": job.profile, "config": job.config,
+                "fast_mode": job.fast.mode if job.fast is not None else None,
+                "threads": job.fast.threads if job.fast is not None else 1,
+                "low_memory": job.low_memory, "lazy": job.lazy,
+                "all_observed": job.all_observed,
+                "pipeline": bool(execution.pipeline),
+                "tunables": _tunables(),
+                "parent_pid": os.getpid(),
+            }
+            job.geometry.blocks()
+            with open(spec["frame_path"], "wb") as handle:
+                pickle.dump((job.frame, dict(job.geometry._cache)), handle,
+                            protocol=pickle.HIGHEST_PROTOCOL)
+            # The threads the kernels will use: 1 when this run decided to
+            # use no compiled kernel (Adversary finding 2).
+            threads = (job.fast.effective_threads() if job.fast is not None else 1)
+            say(f"permutations: {workers} worker processes (spawn), "
+                f"{threads} thread(s) each; matrix shared as "
+                f"{info['matrix_shared_as']}")
+            context = multiprocessing.get_context("spawn")
+            with _BlasOneThread():
+                executor = ProcessPoolExecutor(max_workers=workers,
+                                               mp_context=context,
+                                               initializer=_init_worker,
+                                               initargs=(spec,))
+                rng = np.random.default_rng(job.config.permutation_seed)
+                t0 = time.perf_counter()
+                for b in range(1, b_total + 1):
+                    states.append(rng.bit_generator.state)
+                    futures[executor.submit(_scan_task, b, states[-1])] = b
+                    advance_one_permutation(rng, n_rows, n_cols, shortcut)
+                    collect([f for f in list(futures) if f.done()])
                 states.append(rng.bit_generator.state)
-                futures[executor.submit(_scan_task, b, states[-1])] = b
-                advance_one_permutation(rng, n_rows, n_cols, shortcut)
-                collect([f for f in list(futures) if f.done()])
-            states.append(rng.bit_generator.state)
-            info["record_pass_s"] = time.perf_counter() - t0
-            info["record_pass"] = "permuted on scratch" if shortcut else "PCG64.advance"
-            while futures:
-                done, _pending = wait(list(futures), return_when=FIRST_COMPLETED)
-                collect(done)
-    except BaseException:
-        if executor is not None:
-            for process in list(getattr(executor, "_processes", {}).values()):
-                process.terminate()
-            executor.shutdown(wait=True, cancel_futures=True)
-            executor = None
-        raise
-    finally:
-        if executor is not None:
-            executor.shutdown(wait=True)
-        shutil.rmtree(tmp, ignore_errors=True)
+                info["record_pass_s"] = time.perf_counter() - t0
+                info["record_pass"] = ("permuted on scratch" if shortcut
+                                       else "PCG64.advance")
+                while futures:
+                    # A timeout, so that a signal handler runs promptly: on
+                    # macOS a lock wait without one is not interrupted.
+                    done, _pending = wait(list(futures), timeout=_DRAIN_POLL_S,
+                                          return_when=FIRST_COMPLETED)
+                    collect(done)
+        except BaseException:
+            guard.cleaning = True
+            if executor is not None:
+                for process in list(getattr(executor, "_processes", {}).values()):
+                    process.terminate()
+                executor.shutdown(wait=True, cancel_futures=True)
+                executor = None
+            raise
+        finally:
+            guard.cleaning = True
+            if executor is not None:
+                if sys.exc_info()[0] is not None:
+                    for process in list(getattr(executor, "_processes", {}).values()):
+                        process.terminate()
+                    executor.shutdown(wait=True, cancel_futures=True)
+                else:
+                    executor.shutdown(wait=True)
+            shutil.rmtree(tmp, ignore_errors=True)
 
     # Every worker's generator must end where the next permutation starts.
     mismatched = [b for b in range(1, b_total + 1)
@@ -673,6 +816,10 @@ def run_in_workers(job, *, workers: int, execution, say, resolved: dict):
             if any(fast._decided.get(k) != v
                    for k, v in reply.get("kernels_decided", {}).items()):
                 fallbacks += 1
+            fast.note_worker_scan(reply.get("kernels_decided", {}),
+                                  reply.get("kernel_verdicts", {}))
+    if fast is not None:
+        fast.warn_worker_fallback()
     peaks = [r["peak_mb"] for r in results.values() if r.get("peak_mb") is not None]
     info.update({
         "worker_pids": len({r["pid"] for r in results.values()}),

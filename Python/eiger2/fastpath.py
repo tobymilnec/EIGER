@@ -25,8 +25,14 @@ Modes (``ExecutionConfig.fast_paths``, ``eiger2 call --fast-paths``):
 
 ``auto`` (default)
     use a kernel if numba imports and the kernel passes its self-test,
-    otherwise run the v2.2.0 numpy code. A self-test failure prints one line
-    on stderr; every outcome is recorded in the run manifest.
+    otherwise run the v2.2.0 numpy code. Any kernel the run needs but cannot
+    use (self-test failed, numba not importable, ...) prints one
+    ``[eiger2] warning`` line on stderr per run, which also says when
+    ``threads`` > 1 is not used; every outcome is recorded in the run
+    manifest. A permutation scan in a worker process that could not use a
+    kernel the parent used is counted in the kernel's
+    ``scans_without_kernel``, raises ``worker_fallback``, and the parent
+    prints one warning line (P1 M3 fix, Adversary findings 1 and 2).
 ``off``
     always the v2.2.0 numpy code.
 ``require``
@@ -584,6 +590,13 @@ class FastPaths:
         self._warned = False
         self._warn = warn or (lambda message: print(message, file=sys.stderr,
                                                     flush=True))
+        # Permutation scans run in worker processes (parallel.run_in_workers):
+        # how many, and per kernel how many ran without a kernel this process
+        # used, with the workers' verdicts (status, reason) behind that.
+        self.worker_scans = 0
+        self.scans_without_kernel = dict.fromkeys(KERNELS, 0)
+        self._worker_verdicts: dict[str, list[tuple[str, str]]] = {
+            name: [] for name in KERNELS}
 
     def for_kind(self, kind: str):
         """The kernel module for a ``CallerProfile.kind``, or ``None``."""
@@ -607,11 +620,88 @@ class FastPaths:
             raise FastPathUnavailable(
                 f"--fast-paths require: {detail}"
             )
-        if not self._warned and any(v["status"] == "failed" for _n, v in bad):
+        if not self._warned:
+            # Any status but "passed" (failed, unavailable, ...): one line
+            # per run (Adversary finding 2).
             self._warned = True
-            self._warn(f"[eiger2] fast path self-test failed, using the v2.2.0 "
-                       f"numpy code: {detail}")
+            self._warn(self._fallback_warning(bad))
         return None
+
+    def _fallback_warning(self, bad) -> str:
+        """The one stderr line for ``auto`` running the numpy code."""
+
+        groups: dict[tuple[str, str], list[str]] = {}
+        for name, verdict in bad:
+            key = (str(verdict.get("status")), str(verdict.get("reason", "")))
+            groups.setdefault(key, []).append(name)
+        detail = "; ".join(f"{', '.join(names)}: {status} ({reason})"
+                           for (status, reason), names in groups.items())
+        if any(status == "failed" for status, _reason in groups):
+            head = "fast path self-test failed"
+        else:
+            head = "compiled kernels not available"
+        message = (f"[eiger2] warning: {head}, using the v2.2.0 numpy code "
+                   f"(same results, slower): {detail}")
+        if self.threads > 1:
+            message += (f"; --threads {self.threads} is not used: the numpy "
+                        "code runs on one thread")
+        return message
+
+    def effective_threads(self) -> int:
+        """Threads the run's kernels actually use: ``threads``, or 1 when the
+        run decided to use no compiled kernel."""
+
+        if self._decided and not any(self._decided.values()):
+            return 1
+        return self.threads
+
+    def note_worker_scan(self, decided: dict[str, bool],
+                         verdicts: dict[str, dict] | None = None) -> None:
+        """Merge one permutation scan's kernel decisions from a worker.
+
+        ``decided`` is the worker's ``{kernel: used}``; ``verdicts`` its
+        self-test verdicts. A kernel this process decided to use and the
+        worker did not counts as a scan without the kernel.
+        """
+
+        self.worker_scans += 1
+        verdicts = verdicts or {}
+        for name, used in decided.items():
+            if self._decided.get(name) and not used:
+                self.scans_without_kernel[name] += 1
+                verdict = verdicts.get(name) or {}
+                key = (str(verdict.get("status", "unknown")),
+                       str(verdict.get("reason", "")))
+                if key not in self._worker_verdicts[name]:
+                    self._worker_verdicts[name].append(key)
+
+    def worker_fallback(self) -> bool:
+        return any(self.scans_without_kernel.values())
+
+    def _worker_reason(self, name: str) -> str:
+        why = "; ".join(f"worker self-test {status}: {reason}"
+                        for status, reason in self._worker_verdicts[name])
+        return (f"worker fallback: {self.scans_without_kernel[name]} of "
+                f"{self.worker_scans} permutation scans in worker processes "
+                f"ran the v2.2.0 numpy code without this kernel ({why})")
+
+    def warn_worker_fallback(self) -> None:
+        """One stderr line from the parent when any worker fell back."""
+
+        if not self.worker_fallback():
+            return
+        parts = []
+        for name in KERNELS:
+            count = self.scans_without_kernel[name]
+            if count:
+                why = "; ".join(f"{status}: {reason}"
+                                for status, reason in self._worker_verdicts[name])
+                parts.append(f"{name} ({count} scans; worker self-test {why})")
+        message = (f"[eiger2] warning: worker fallback: permutation scans in "
+                   f"worker processes ran the v2.2.0 numpy code (same results, "
+                   f"slower) without the compiled kernel(s) "
+                   f"{', '.join(parts)}, of {self.worker_scans} scans in workers")
+        self._warn(message)
 
     def _check_thread_pool(self) -> None:
         if self._thread_info is not None:
@@ -661,15 +751,25 @@ class FastPaths:
                 used = False
                 reason = (f"self-test {verdict['status']}: {verdict.get('reason', '')}"
                           if verdict else "unavailable")
+            if self.scans_without_kernel[name]:
+                reason = self._worker_reason(name)
             kernels[name] = {
                 "used": bool(used),
                 "reason": reason,
                 "selftest": verdict["status"] if verdict else "not_run",
                 "calls": int(self.calls[name]),
+                # Permutation scans in worker processes that ran without
+                # this kernel although this (the parent) process used it.
+                "scans_without_kernel": int(self.scans_without_kernel[name]),
             }
-        record: dict[str, Any] = {"mode": self.mode, "kernels": kernels}
+        record: dict[str, Any] = {
+            "mode": self.mode, "kernels": kernels,
+            "worker_fallback": bool(self.worker_fallback()),
+            "worker_scans": int(self.worker_scans),
+        }
         threads: dict[str, Any] = {
             "requested": self.threads,
+            "effective": int(self.effective_threads()),
             "threaded_calls": {k: int(v) for k, v in self.threaded_calls.items()},
         }
         if self._thread_info is not None:

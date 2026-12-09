@@ -92,6 +92,17 @@ def fast_path_problems(manifest: dict) -> list[str]:
         elif not (entry.get("selftest") == "passed" and entry.get("used")
                   and entry.get("calls", 0) > 0):
             problems.append(f"{name}: {entry}")
+        elif entry.get("scans_without_kernel", 0):
+            problems.append(f"{name}: worker fallback in "
+                            f"{entry['scans_without_kernel']} permutation scans: "
+                            f"{entry.get('reason', '')}")
+    # P1 M3 fix (Adversary finding 1): a permutation scan in a worker that ran
+    # the numpy code is a problem; a manifest without the field predates it.
+    if "worker_fallback" not in record:
+        problems.append("worker_fallback not in the manifest (written before "
+                        "the P1 M3 fix)")
+    elif record["worker_fallback"]:
+        problems.append("worker_fallback: true")
     return problems
 
 
