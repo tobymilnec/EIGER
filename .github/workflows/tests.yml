@@ -165,3 +165,17 @@ jobs:
       # CSD3 (P1 bundle H0b) is added under tests/fixtures/legacy_golden/.
       - name: Legacy lock
         run: python -m pytest -q -rs tests/test_legacy_lock.py
+      # Diagnostic only (P1 M6 fix): one whole gemm against row-blocked calls
+      # under several block layouts, recorded as JSON. It does not gate the
+      # job, and it runs even when an earlier step failed.
+      - name: BLAS block-layout probe (diagnostic)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: python tools/blas_block_probe.py --out "$RUNNER_TEMP/blas_block_probe.json"
+      - name: Upload the BLAS block-layout probe
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: blas-block-probe
+          path: ${{ runner.temp }}/blas_block_probe.json
+          if-no-files-found: warn
