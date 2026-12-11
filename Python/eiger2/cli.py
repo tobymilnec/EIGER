@@ -265,8 +265,10 @@ def _chromosome_column(path: Path, no_header: bool):
 
 
 def _text_chromosomes(frame: pd.DataFrame, path: Path, column, no_header: bool):
-    """Chromosome names exactly as written: a name pandas reads as missing
-    ("NA", ...) is read again as text (M7 items C16, C18d)."""
+    """The chromosome column as v2.3.1 parsed it, except where that parse gives
+    a missing value ("NA", ...): only then is the column read again as text
+    (M7 item C18d). Spellings such as ``01``, ``+1`` or `` 1`` keep v2.3.1's
+    (and v2.2.0's) parse, ``1``, so ``call`` output is unchanged (M7ab F1)."""
 
     if column is None or column not in frame.columns or not frame[column].isna().any():
         return frame
@@ -360,8 +362,7 @@ def load_matrix_file(
     """
 
     chrom = _chromosome_column(path, no_header)
-    frame = _read_table(path, header=None if no_header else "infer",
-                        **({"dtype": {chrom: str}} if chrom is not None else {}))
+    frame = _read_table(path, header=None if no_header else "infer")
     frame = _text_chromosomes(frame, path, chrom, no_header)
     if no_header:
         # chr, start, end, then samples. A third column that is not an end
@@ -408,12 +409,11 @@ def load_matrix_file(
 def _load_locations(path: Path, no_header: bool = False) -> pd.DataFrame:
     """``--locations`` read and standardised to ``chr/start/end``."""
 
-    # Chromosome names as text, "NA" included: pandas would read 1, 2, NA as
-    # 1.0, 2.0 and NaN (M7 item C18d).
+    # Parsed as in v2.3.1; a chromosome column with a missing value (pandas
+    # reads 1, 2, NA as 1.0, 2.0, NaN) is read again as text (M7 C18d, F1).
     chrom = _chromosome_column(path, no_header)
-    raw = _read_table(path, header=None if no_header else "infer",
-                      keep_default_na=False,
-                      **({"dtype": {chrom: str}} if chrom is not None else {}))
+    raw = _read_table(path, header=None if no_header else "infer")
+    raw = _text_chromosomes(raw, path, chrom, no_header)
     if no_header:
         raw.columns = ["chr", "start", "end"][: raw.shape[1]] + list(
             raw.columns[3:]

@@ -450,3 +450,84 @@ def test_b9_confidence_intervals_only_for_testable_regions():
 def test_b10_min_delta_nan_is_rejected():
     with pytest.raises(ValueError, match="min_delta"):
         AnnotateConfig(contrast=("a", "b"), min_delta=float("nan")).validate()
+
+
+# --------------------------------------------------------------------------
+# M7ab fix F1: C18d must not change how v2.3.1 parsed chromosome names
+# --------------------------------------------------------------------------
+
+#: Spellings that v2.2.0 and v2.3.1 read as the integers 1 and 2, so ``call``
+#: wrote chromosomes "1" and "2". They must still do so.
+F1_SPELLINGS = {"zero_padded": ("01", "02"), "plus_sign": ("+1", "+2"),
+                "space_padded": (" 1", " 2")}
+
+
+@pytest.fixture(scope="module")
+def f1_data():
+    return make_dataset(seed=7, n_samples=10,
+                        chromosomes=(("chr1", 3050), ("chr2", 3050)))
+
+
+def _f1_write(root: Path, data, names: tuple[str, str], layout: str) -> list[str]:
+    betas, locations = data
+    root.mkdir(parents=True, exist_ok=True)
+    samples = [f"S{i}" for i in range(betas.shape[1])]
+    locations = locations.copy()
+    locations["chr"] = locations["chr"].map({"chr1": names[0], "chr2": names[1]})
+    frame = pd.DataFrame(betas, columns=samples)
+    if layout == "matrix":
+        pd.concat([locations, frame], axis=1).to_csv(
+            root / "m.tsv", sep="\t", index=False, na_rep="NA")
+        return ["--matrix", str(root / "m.tsv")]
+    frame.to_csv(root / "b.tsv", sep="\t", index=False, na_rep="NA")
+    locations.to_csv(root / "l.tsv", sep="\t", index=False)
+    return ["--betas", str(root / "b.tsv"), "--locations", str(root / "l.tsv")]
+
+
+def _f1_call(root: Path, inputs: list[str], mode: list[str]) -> dict[str, bytes]:
+    out = root / "out"
+    assert cli.main(["call", *inputs, *mode, "--fdr-replicates", "2",
+                     "--out", str(out), "--quiet"]) == 0
+    return {name: (out / name).read_bytes() for name in
+            ("regions.csv", "discoveries.csv", "permutations.csv")
+            if (out / name).exists()}
+
+
+@pytest.mark.parametrize("spelling", list(F1_SPELLINGS))
+def test_f1_numeric_chromosome_spellings_parse_as_in_v231(tmp_path, spelling):
+    """v2.3.1 read ``01``, ``+1`` and `` 1`` as 1; 8a4ffbb kept the spelling."""
+
+    names = F1_SPELLINGS[spelling]
+    pd.DataFrame({"chr": list(names), "start": [10, 20], "end": [11, 21]}).to_csv(
+        tmp_path / "l.tsv", sep="\t", index=False)
+    assert cli._load_locations(tmp_path / "l.tsv")["chr"].tolist() == ["1", "2"]
+    pd.DataFrame({"chr": list(names), "start": [10, 20], "end": [11, 21],
+                  "S1": [0.1, 0.2]}).to_csv(tmp_path / "m.tsv", sep="\t", index=False)
+    _m, locations, _s = cli.load_matrix_file(tmp_path / "m.tsv")
+    assert locations["chr"].tolist() == ["1", "2"]
+
+
+@pytest.mark.parametrize("layout", ["betas", "matrix"])
+@pytest.mark.parametrize("spelling", list(F1_SPELLINGS))
+def test_f1_legacy_call_bytes_match_the_v231_parse(tmp_path, f1_data, layout,
+                                                    spelling):
+    """``call --legacy`` on each spelling writes the bytes of the plain ``1``/``2``
+    run, which is what v2.3.1 (and v2.2.0) wrote for these spellings."""
+
+    legacy = ["--legacy"]
+    plain = _f1_call(tmp_path / "plain",
+                     _f1_write(tmp_path / "plain", f1_data, ("1", "2"), layout), legacy)
+    other = _f1_call(tmp_path / spelling,
+                     _f1_write(tmp_path / spelling, f1_data, F1_SPELLINGS[spelling],
+                               layout), legacy)
+    assert other == plain
+    assert b"\n1," in plain["regions.csv"] or b",1," in plain["regions.csv"]
+
+
+def test_f1_win_call_bytes_match_the_v231_parse(tmp_path, f1_data):
+    plain = _f1_call(tmp_path / "plain",
+                     _f1_write(tmp_path / "plain", f1_data, ("1", "2"), "betas"), [])
+    padded = _f1_call(tmp_path / "padded",
+                      _f1_write(tmp_path / "padded", f1_data, ("01", "02"), "betas"),
+                      [])
+    assert padded == plain
