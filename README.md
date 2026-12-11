@@ -147,9 +147,10 @@ are byte-identical to v2.2.0 run in the same environment (numpy feature
 release, numba, pandas, BLAS library and BLAS thread setting) on the same
 platform, as `tools/compare_runs.py` defines identity, with any
 `--fast-paths`, `--threads` and `--workers` setting. One exception: where the
-BLAS library is not row-block invariant (seen on Linux x86-64 with OpenBLAS,
-not on macOS arm64), the descriptive `axis_*` columns and the manifest's axis
-block can differ from v2.2.0 in the last bits (measured at most 2.8e-16 of
+axis loadings' row blocks are not bit-identical to one whole call (on Linux
+x86-64 with OpenBLAS; on macOS arm64 only when the blocks' self-test fails,
+seen with a single candidate axis), the descriptive `axis_*` columns and the
+manifest's axis block can differ from v2.2.0 in the last bits (measured at most 2.8e-16 of
 the largest loading, no axis verdict changed); regions, q-values and
 `permutations.csv` are unaffected, and the manifest's
 `memory.paths.axis_loadings` says whether a run's loadings are verified

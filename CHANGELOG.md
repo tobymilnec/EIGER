@@ -19,7 +19,10 @@ Since 2.3.0 the axis step computes its loadings in row blocks instead of
 holding a second copy of the matrix (about 21 GB at genome scale). A
 self-test checks the blocks against one call on the first rows only. On
 macOS arm64 (Accelerate) blocks that pass it matched one whole call in every
-tested case, so the `axis_*` columns are byte-identical to v2.2.0 there. On
+tested case, so the `axis_*` columns are byte-identical to v2.2.0 there for
+runs whose self-test passes (all tested cohort runs); with a single
+candidate axis the self-test fails there too and they may differ in the last
+bits, as below. On
 Linux x86-64 (OpenBLAS; AMD EPYC and Intel Xeon CI runners) some blocks pass
 it and still differ from one whole call in the last bits: the largest
 relative difference measured was 2.8e-16 of the largest loading (bound
@@ -40,9 +43,11 @@ for blocked loadings, with a note). `--axis-annotations off` skips the step.
   `axis_*` columns only for runs whose self-test fails (seen with a single
   candidate axis); the tested cohort runs (CPGEA chr21 at n = 100 and 374,
   and the n = 100 genome) are byte-identical to v2.2.0.
-- The self-test window is built from informative rows. A window of
-  all-missing, constant or one-sample rows (zero rows after centring) used to
-  pass whatever the BLAS did; such a run now reports `inconclusive`.
+- The self-test window is built from informative rows (at least half the
+  samples nonzero after centring). A leading window of all-missing, constant
+  or one-sample rows (zero rows after centring) used to pass whatever the
+  BLAS did; such rows are now skipped, so the verdict comes from informative
+  rows, and it is `inconclusive` only when the matrix has too few of them.
 
 **Faster, and smaller at genome scale.** Measured on one Apple M3 Max
 (16 cores, 64 GB), isolated runs, median of 3 after a discarded warm-up, with
