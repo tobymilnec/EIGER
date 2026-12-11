@@ -4,10 +4,43 @@ All notable changes to EIGER. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased] (2.3.1, in progress)
+## [2.3.1]
 
-**Results unchanged**, as for 2.3.0: byte-identical to v2.2.0 in the same
-environment, with the compiled kernels on or off.
+**Results unchanged from 2.2.0 and 2.3.0.** For the same inputs and options,
+`regions.csv`, `discoveries.csv` and `permutations.csv` are byte-identical to
+v2.2.0 run in the same environment, with the compiled kernels on or off and
+at every `--threads` and `--workers` count. `--legacy` (alias of
+`--mode adj`) is locked to v2.2.0's bytes by a frozen golden set
+(`tests/test_legacy_lock.py`).
+
+**Faster, and smaller at genome scale.** Measured on one Apple M3 Max
+(16 cores, 64 GB), isolated runs, median of 3 after a discarded warm-up, with
+`--fast-paths require --threads 4 --workers 4`, against 2.3.0 (which writes
+2.2.0's bytes) on the same machine with its defaults:
+
+| input, B = 99 | mode | 2.3.0 | 2.3.1 | factor |
+|---|---|---|---|---|
+| synthetic, 200,000 CpGs × 100 samples | win | 196.8 s | 15.9 s | 12.4× |
+| synthetic, 200,000 CpGs × 100 samples | adj | 30.6 s | 15.2 s | 2.0× |
+| synthetic, 200,000 CpGs × 500 samples | win | 1,032.5 s | 74.5 s | 13.9× |
+| synthetic, 200,000 CpGs × 500 samples | adj | 136.6 s | 65.9 s | 2.1× |
+
+- Mode adj gains less because most of its time is numpy's serial shuffle
+  (about 6 ns per matrix element per permutation), which identical results
+  require.
+- Whole genome (CPGEA, 26,775,099 CpGs × 100 samples, B = 99, `.npy` input,
+  4 threads × 4 workers, same Mac, single runs): mode win 30.8 min, mode adj
+  30.3 min. Anonymous memory of the process tree: at most 12.8 GB (win, with
+  4 workers started) and 3.0 GB (adj). For context only, not a like-for-like
+  comparison: v2.2.0 took 29 to 30 h (win) and 2.7 to 2.8 h (adj), with a
+  peak of about 51 GB, on the Linux workstation of the published benchmarks
+  (different hardware, under concurrent load).
+- On small inputs 2.3.1 holds more memory than 2.3.0, not less: the
+  permutation pipeline holds about one more chromosome of rows and each
+  worker has its own scan buffers. At 200,000 × 100 the process tree's
+  anonymous peak is, for win, 0.61 GB (2.3.0), 0.65 GB (2.3.1, one thread,
+  no workers) and 1.09 GB (4 threads × 4 workers); for adj, 0.60, 0.84 and
+  1.34 GB. `--no-pipeline` and fewer workers trade time for memory.
 
 ### Added
 
@@ -52,8 +85,13 @@ environment, with the compiled kernels on or off.
   they were chosen, and a digest of the recorded generator states
   (`execution.resolved`).
 
-### Fixed (P1 M3 review, Adversary findings 1-3; no result changes)
+### Fixed (no result changes)
 
+- Checking that `--betas` values lie in [0, 1] no longer copies the whole
+  matrix when it arrives as an `ndarray` subclass other than `np.memmap`
+  (numpy's `nanmin`/`nanmax` copy such arrays and build a NaN mask: over
+  20 GB for the 100-sample CPGEA genome read through its benchmark driver).
+  It now reads a plain view.
 - `--fast-paths auto` now warns (one stderr line) whenever a needed kernel
   is not used, including when numba is not installed. With `--threads N > 1`
   the line says that the threads are not used, the progress line no longer
@@ -81,7 +119,6 @@ environment, with the compiled kernels on or off.
 - Two Python threads entering the threaded kernels at once is an error
   instead of a process abort (numba's `workqueue` layer).
 - `segment` refuses a fractional `max_gap_edges` (no caller passes one).
-- `__version__` is `2.3.1.dev0`.
 
 ## [2.3.0]
 
@@ -142,5 +179,6 @@ v2.2.0 installed from its tag, in the lock-file environment
 The permutation-based coordination FDR (`coordination_qvalue`) replaces the
 earlier discovery pipeline; see the user guide's migration section.
 
+[2.3.1]: https://github.com/tobymilnec/EIGER/compare/v2.3.0...v2.3.1
 [2.3.0]: https://github.com/tobymilnec/EIGER/compare/v2.2.0...v2.3.0
 [2.2.0]: https://github.com/tobymilnec/EIGER/releases/tag/v2.2.0

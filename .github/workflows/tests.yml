@@ -115,3 +115,53 @@ jobs:
           name: differential-outputs
           path: ${{ runner.temp }}/differential
           if-no-files-found: ignore
+
+  # The Linux x86-64 gate of the compiled kernels (P1 fail-safe 9). Their
+  # identity to the numpy code rests on two properties first verified on
+  # Apple silicon only: numba never contracting a multiply and an add into
+  # one fused operation (FMA), and the BLAS library giving the same bits for
+  # a block of rows as for one call on all of them (the axis loadings).
+  # x86-64 with FMA, AVX2 or AVX-512 is where either can break. Lock-file
+  # environment, so the BLAS is the one the benchmarks used.
+  kernel-selftest:
+    name: kernel self-tests, Linux x86-64 (lock file, Python 3.11)
+    runs-on: ubuntu-latest
+    env:
+      NUMBA_NUM_THREADS: "4"
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install the checkout with the lock file
+        run: |
+          python -m pip install --upgrade pip
+          pip install -c constraints/benchmark-2026.txt \
+                      -c constraints/dev-2026.txt -e ".[legacy,dev]"
+          pip check
+      - name: Record the CPU (must be x86-64)
+        run: |
+          test "$(uname -m)" = x86_64
+          lscpu | grep -E "Model name|^CPU\(s\)" || true
+          echo "SIMD: $(grep -ow 'fma\|avx2\|avx512[a-z_]*' /proc/cpuinfo | sort -u | tr '\n' ' ')"
+          python -c "import numpy; numpy.show_config()" | grep -iA3 "blas" | head -20
+      # Every kernel, serial and threaded, against the numpy code, bit for
+      # bit, over a fixed table of shapes; and numpy's random streams against
+      # their frozen digests. A fresh cache, so nothing is reused.
+      - name: Kernel self-test (eiger2 selftest --require)
+        env:
+          EIGER_CACHE_DIR: ${{ runner.temp }}/eiger_cache
+          NUMBA_CACHE_DIR: ${{ runner.temp }}/numba_cache
+        run: python -m eiger2.cli selftest --require
+      - name: Kernel, BLAS block-invariance and random-stream tests
+        run: >
+          python -m pytest -q tests/test_fastpath.py tests/test_low_memory.py
+          tests/test_p8_identity.py tests/test_rng_stream.py
+          tests/test_parallel_permutations.py
+      # Skips (with its reason) until the Linux golden set made by v2.2.0 on
+      # CSD3 (P1 bundle H0b) is added under tests/fixtures/legacy_golden/.
+      - name: Legacy lock
+        run: python -m pytest -q -rs tests/test_legacy_lock.py

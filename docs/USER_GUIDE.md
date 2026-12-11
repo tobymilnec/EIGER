@@ -1,27 +1,40 @@
 # EIGER user guide
 
-This guide covers EIGER 2.3: installation, inputs, `eiger2 call` and its
-options, the output files, how to read the results, `eiger2 annotate`,
-`eiger2 convert`, the Python API and migration from earlier versions. The [README](../README.md) is the short
-version.
+This guide covers EIGER 2.3.1: installation, inputs, `eiger2 call` and its
+options, the output files, how to read the results, runtime and memory,
+running on a cluster, `eiger2 annotate`, `eiger2 convert`, the Python API,
+reproducing the original EIGER caller and migration from earlier versions.
+The [README](../README.md) is the short version.
 
 ## Installation
 
 ```sh
-pip install eiger-2.3.0-py3-none-any.whl                # default: numpy, pandas, scipy
-pip install "./eiger-2.3.0-py3-none-any.whl[legacy]"    # also numba, scikit-learn
+pip install eiger-2.3.1-py3-none-any.whl                # default: numpy, pandas, scipy
+pip install "./eiger-2.3.1-py3-none-any.whl[legacy]"    # also numba, scikit-learn
+pip install "./eiger-2.3.1-py3-none-any.whl[fast]"      # numba only: the compiled kernels
 pip install ".[legacy,dev]"                                # from a checkout, with tests
 ```
 
 Python 3.11 or later. The default install is enough for everything except
 `--mode adj` (alias `--legacy`). Without the extra, `--mode adj` exits with an
-install hint.
+install hint. With numba installed (`[fast]` or `[legacy]`), runs use the
+compiled kernels, which give the same bytes as the numpy code and are faster
+([Runtime and memory](#runtime-and-memory)).
 `environment.yml` describes an equivalent conda environment.
 
-**Reproducibility guarantee.** For the same inputs and options, EIGER 2.3.0
-writes primary outputs that are byte-identical to v2.2.0 run in the *same
-environment*: the same numpy feature release (x.y), numba version, pandas
-version, BLAS library and BLAS thread setting. The primary outputs are
+**Reproducibility guarantee.** For the same inputs and options, EIGER 2.3.1
+(like 2.3.0) writes primary outputs that are byte-identical to v2.2.0 run in
+the *same environment*: the same numpy feature release (x.y), numba version,
+pandas version, BLAS library and BLAS thread setting, on the same platform.
+This holds for every `--fast-paths` setting, every `--threads` and
+`--workers` count and with or without the permutation pipeline: these
+options change how a run executes, never what it computes (each thread or
+worker repeats the serial arithmetic on its own share of the work, and no
+floating-point sum is split between them). The guarantee is per platform.
+Two platforms (for example macOS arm64 with Accelerate and Linux x86-64 with
+OpenBLAS) can differ in the last bits of BLAS results; in the CPGEA genome
+this changed only the descriptive `axis_effect` columns, by at most
+3.1e-14, and no region, score, q-value or permutation row. The primary outputs are
 `regions.csv`, `discoveries.csv`, `permutations.csv`,
 `null_region_scores.npz` and the manifest's result blocks; the exact rule is
 `tools/compare_runs.py`, which ignores only run metadata (times, paths,
@@ -347,11 +360,16 @@ experimental.
 | `--axis-annotations` | `descriptive` | or `off`, `experimental-inference` |
 | `--scan-mode` | `chromosome` | or `whole` (same results, more memory) |
 | `--storage-dtype` | `float64` | `float32` reduces matrix storage; peak-memory savings vary |
+| `--fast-paths` | `auto` | `auto`: the compiled kernels when numba is installed and their self-test passes, else the numpy code (one warning line); `off`: the numpy code; `require`: the kernels or exit 1. Same results in all three |
+| `--threads` | 1 | `N` or `auto`: threads sharing the compiled pair kernels. Needs the kernels and `NUMBA_NUM_THREADS` ≥ N |
+| `--workers` | 1 | `N` or `auto`: processes running the permutation scans (at most B) |
+| `--temp-dir` | system temporary directory | where workers' temporary matrix copy goes, when one is needed |
+| `--no-pipeline` | off | do not draw the next permutation on a second thread (less memory, slower) |
 | `--no-discoveries-table`, `--save-null-scores`, `--quiet` | off | output and progress controls |
 
 An option of one mode used with the other mode is an error (exit 1), and so is
 `--legacy --mode win` (exit 2). A missing input file is an error (exit 1) with
-a one-line message. `--threads N|auto`, `--workers N|auto`, `--temp-dir DIR`
+a one-line message. `--fast-paths`, `--threads`, `--workers`, `--temp-dir`
 and `--no-pipeline` say how the run executes and never change a result
 (see [Runtime and memory](#runtime-and-memory)). Exit codes
 are 0 for success (including no candidates), 1 for an input or method error
@@ -436,6 +454,89 @@ Ctrl-C or SIGTERM (a Slurm time limit, `scancel`) stops the workers and
 removes the temporary files before the run exits. After SIGKILL the workers
 stop within about a second, but the `eiger2-workers-*` folder in
 `--temp-dir` stays. In a batch job, point `--temp-dir` at job-local scratch.
+
+**Measured time and memory (2.3.1).** One Apple M3 Max (16 cores, 64 GB,
+macOS), B = 99, `--fast-paths require`, isolated runs. Synthetic inputs:
+median of 3 runs after a discarded warm-up. Genome: single runs. Memory is
+the anonymous memory of the whole process tree (main process and workers),
+in GB of 10^9 bytes; a memory-mapped `.npy` input is not included, because
+its pages belong to the file cache.
+
+| input | mode | 2.3.0 (= v2.2.0 bytes) | 2.3.1, 1 thread | 2.3.1, 4 threads × 4 workers |
+|---|---|---|---|---|
+| 200,000 CpGs × 100 samples | win | 196.8 s, 0.61 GB | 61.9 s, 0.65 GB | 15.9 s, 1.09 GB |
+| 200,000 CpGs × 100 samples | adj | 30.6 s, 0.60 GB | 15.4 s, 0.84 GB | 15.2 s, 1.34 GB |
+| 200,000 CpGs × 500 samples | win | 1,032.5 s, 4.98 GB | 367.4 s, 3.94 GB | 74.5 s, 5.63 GB |
+| 200,000 CpGs × 500 samples | adj | 136.6 s, 1.80 GB | 71.5 s, 3.40 GB | 65.9 s, 3.94 GB |
+| CPGEA genome, 26,775,099 CpGs × 100 samples, float64 `.npy` (21.4 GB, mapped) | win | not run | not run | 30.8 min, at most 12.8 GB |
+| same | adj | not run | not run | 30.3 min, 3.0 GB |
+
+The genome win figure depends on how many workers start: each holds about
+4.3 GB, and 6.4 GB was measured when 2 of the 4 started. Mode adj is held at
+about the time of numpy's serial shuffle, so threads and workers help it
+little. Workers and the pipeline cost memory: on small inputs 2.3.1 can use
+more than 2.3.0. To size a job, measure one chromosome with the intended
+`--threads` and `--workers`, and read `memory` and `execution.resolved` in
+its `run_manifest.json`.
+
+## Running on a cluster
+
+A Slurm job script for one `eiger2 call`. Replace the values marked `EDIT`.
+It follows three rules:
+
+* **Cores from the allocation.** Threads and workers come from
+  `SLURM_CPUS_PER_TASK`, never from the node's core count. Here
+  `--workers 4 --threads auto` gives each of the 4 workers
+  `SLURM_CPUS_PER_TASK / 4` threads; `NUMBA_NUM_THREADS` must be at least
+  that. BLAS and OpenMP threads stay at 1.
+* **Memory request = anonymous peak + the size of the `.npy` input.** Slurm
+  charges the memory-mapped input's file pages to the job, although it can
+  reclaim them. For the 100-sample genome in mode win: 12.8 GB + 21.4 GB,
+  rounded up to 40 GB (and up to a multiple of the partition's memory per
+  core). `--workers auto` reads the job's cgroup limit, not the node's
+  memory.
+* **Node-local scratch** for the input (never memory-map over a network
+  filesystem), the outputs, `--temp-dir`, and the numba and EIGER caches: a
+  cache on a shared filesystem can serve a kernel compiled for another CPU.
+
+```bash
+#!/usr/bin/env bash
+#SBATCH --job-name=eiger
+#SBATCH --account=EDIT
+#SBATCH --partition=EDIT
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=16
+#SBATCH --mem=40G
+#SBATCH --time=02:00:00
+set -euo pipefail
+
+IN=EDIT/converted      # from eiger2 convert: betas.npy, betas.samples.tsv, betas.locations.tsv
+OUT=EDIT/results       # on the shared filesystem; must not exist yet
+
+export NUMBA_NUM_THREADS="$SLURM_CPUS_PER_TASK"
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+
+LOCAL="${TMPDIR:-/tmp}/eiger_$SLURM_JOB_ID"     # node-local scratch
+mkdir -p "$LOCAL/in" "$LOCAL/tmp" "$LOCAL/out"
+export NUMBA_CACHE_DIR="$LOCAL/numba_cache" EIGER_CACHE_DIR="$LOCAL/eiger_cache"
+# Copy the results back and clean up, also after a failure or the time limit.
+trap 'mkdir -p "$OUT"; cp -r "$LOCAL/out/." "$OUT/"; rm -rf "$LOCAL"' EXIT
+
+cp "$IN/betas.npy" "$IN/betas.samples.tsv" "$IN/betas.locations.tsv" "$LOCAL/in/"
+eiger2 selftest --require > "$LOCAL/out/selftest.json"
+eiger2 call --betas "$LOCAL/in/betas.npy" --samples "$LOCAL/in/betas.samples.tsv" \
+    --locations "$LOCAL/in/betas.locations.tsv" --out "$LOCAL/out" \
+    --mode win --fast-paths require --workers 4 --threads auto \
+    --temp-dir "$LOCAL/tmp"
+```
+
+`eiger2 selftest --require` stops the job before the long run if a compiled
+kernel does not reproduce the numpy code on this CPU, and
+`--fast-paths require` makes the run stop rather than fall back. For a
+timing, request the node exclusively (`#SBATCH --exclusive`). Without
+workers (`--workers 1 --threads auto`), the run uses all the job's CPUs as
+threads and holds less memory, but is slower in mode win.
 
 ## Annotating regions with groups (`eiger2 annotate`)
 
@@ -633,6 +734,36 @@ scripts. The mode is recorded as the manifest's top-level `mode`
 (`"win"` or `"adj"`). Every other output value is the same as in 2.2: the
 profile names `newer` and `legacy`, the `caller` column, the `EIGER2_` and
 `EIGER1_` prefixes and `reference_profile`.
+
+## Reproducing the original EIGER caller
+
+`--legacy` runs the original EIGER caller: the covariance of adjacent CpGs
+with the 2023 code, first used in **[CITATION TO BE ADDED BY THE AUTHOR
+BEFORE RELEASE: P1 decision D7]**. It is supported permanently. It stays an
+alias of `--mode adj`, prints no deprecation note, and will not be removed or
+renamed.
+
+It gives the same regions as v2.2.0. In the same environment,
+`regions.csv`, `discoveries.csv` and `permutations.csv` of `--legacy`,
+`--mode adj`, `--legacy --no-impute`, `--legacy --cov-threshold 0.02` and
+`--legacy --mask-mode mask-fixed` are byte-identical to the output of v2.2.0.
+A test (`tests/test_legacy_lock.py`) compares them with a frozen set of
+v2.2.0 outputs, with the numpy code, the compiled kernels, threads and
+worker processes. The frozen files are never regenerated. The 2.2 release
+changed what `--legacy` computes compared with earlier releases
+([Migrating](#migrating-from-earlier-versions)); to reproduce the output of a
+release before 2.2, install that release.
+
+It is also faster, and at genome scale much smaller than v2.2.0. Measured on
+one Apple M3 Max with `--threads 4 --workers 4`, against 2.3.0 (which writes
+v2.2.0's bytes) on the same machine: 30.6 s to 15.2 s (2.0×) at
+200,000 CpGs × 100 samples, and 136.6 s to 65.9 s (2.1×) at 500 samples. The
+100-sample CPGEA genome takes 30.3 minutes with 3.0 GB of anonymous memory;
+v2.2.0 took 2.7 to 2.8 hours with about 51 GB peak, on a different
+workstation under concurrent load, so that comparison is context, not a
+measured factor. On small inputs it can use more memory than 2.3.0 (the
+table in [Runtime and memory](#runtime-and-memory)). Most of the remaining
+time is numpy's serial shuffle, which identical results require.
 
 ## Migrating from earlier versions
 

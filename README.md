@@ -17,9 +17,9 @@ sample axis from local ones. They do not establish biological origin.
 EIGER needs Python 3.11 or later. It depends on numpy, pandas and scipy.
 
 ```sh
-pip install eiger-2.3.0-py3-none-any.whl          # a built wheel
+pip install eiger-2.3.1-py3-none-any.whl          # a built wheel
 pip install .                                        # or from a source checkout
-pip install "./eiger-2.3.0-py3-none-any.whl[legacy]" # adds --mode adj
+pip install "./eiger-2.3.1-py3-none-any.whl[legacy]" # adds --mode adj
 ```
 
 The `legacy` extra adds numba and scikit-learn. Only `--mode adj` (alias
@@ -131,12 +131,23 @@ physical memory fell from 7.2 to 2.1 GB (mode adj) and from 5.4 to 2.2 GB
 (mode win). `--storage-dtype float32` halves the analysed matrix. Progress, with an estimated time remaining, is printed to
 stderr.
 
+2.3.1 adds compiled kernels (install numba, e.g. the `fast` extra),
+`--threads` and `--workers`, with the same results. On a 16-core Apple M3 Max
+with `--threads 4 --workers 4`, 200,000 CpGs × 100 samples take 15.9 s in
+mode win (196.8 s with 2.3.0) and 15.2 s in mode adj (30.6 s), and the
+100-sample CPGEA genome (26.8 million CpGs) takes about 31 minutes in either
+mode. The user guide has the full table, the memory figures and a Slurm
+example.
+
 ## Reproducibility
 
-EIGER 2.3.0 gives the same results as 2.2.0: its primary outputs are
-byte-identical to v2.2.0 run in the same environment (numpy feature release,
-numba, pandas, BLAS library and BLAS thread setting), as
-`tools/compare_runs.py` defines identity. numpy does not guarantee its random
+EIGER 2.3.1 gives the same results as 2.2.0 and 2.3.0: its primary outputs
+are byte-identical to v2.2.0 run in the same environment (numpy feature
+release, numba, pandas, BLAS library and BLAS thread setting) on the same
+platform, as `tools/compare_runs.py` defines identity, with any
+`--fast-paths`, `--threads` and `--workers` setting. `--legacy`, the original
+EIGER caller, is supported permanently and locked to v2.2.0's output (see
+the user guide). numpy does not guarantee its random
 streams across feature releases, so every run records
 `reproducibility.rng_stream_matches_reference`. The environment of the
 published benchmarks is `constraints/benchmark-2026.txt` (Python 3.11, numpy

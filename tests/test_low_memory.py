@@ -127,6 +127,28 @@ def test_loadings_equal_one_call_on_the_whole_matrix(n_rows, block_rows, method,
         assert rows.report["n_blocks"] == -(-n_rows // block_rows)
 
 
+def test_loadings_at_the_default_block_size_equal_one_call():
+    """BLAS chunk invariance at the block size runs really use (P1 fail-safe 9).
+
+    The cases above use tiny blocks. Here M is the default (65,536 rows at
+    100 samples) and the matrix is just over the self-test window, so the
+    run's own self-test, and then the blocks, meet the BLAS at full size.
+    Whichever method the BLAS allows, the bits must be one call's.
+    """
+
+    n_samples = 100
+    m = max(core.LOADING_BLOCK_ROWS,
+            -(-core.LOADING_MIN_BLOCK_BYTES // (8 * n_samples)))
+    n_rows = core.LOADING_SELFTEST_BLOCKS * m + 4_321
+    matrix = _matrix(n_rows, n_samples, seed=7)
+    directions = _directions(n_samples, 3, seed=8)
+    rows = CentredRows(matrix)
+    assert rows.block_rows == m
+    got = rows.loadings(directions)
+    assert rows.report["method"] in BLOCKED
+    assert got.tobytes() == (_v220_filled(matrix) @ directions.T).tobytes()
+
+
 def test_blocks_are_never_small():
     """M is at least LOADING_BLOCK_ROWS and LOADING_MIN_BLOCK_BYTES of rows."""
 

@@ -407,10 +407,14 @@ def load_inputs(
 def _validate(
     matrix: np.ndarray, locations: pd.DataFrame, samples: list[str]
 ) -> tuple[np.ndarray, pd.DataFrame, list[str]]:
-    if np.nanmin(matrix) < -1e-9 or np.nanmax(matrix) > 1 + 1e-9:
+    # A plain ndarray view: numpy's nanmin/nanmax copy the whole matrix (and
+    # build a NaN mask) for any ndarray subclass other than np.memmap.
+    values = np.asarray(matrix)
+    low, high = np.nanmin(values), np.nanmax(values)
+    if low < -1e-9 or high > 1 + 1e-9:
         raise SystemExit(
             "--betas must contain methylation proportions in [0, 1]; values "
-            f"range from {np.nanmin(matrix):.3f} to {np.nanmax(matrix):.3f}. "
+            f"range from {low:.3f} to {high:.3f}. "
             "Percentages should be divided by 100."
         )
     # Any row order is accepted: the pipeline groups rows by chromosome in
