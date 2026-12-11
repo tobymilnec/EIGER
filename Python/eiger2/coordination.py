@@ -219,14 +219,19 @@ class CallerProfile:
                 raise ValueError("statistic must be 'correlation' or 'covariance'")
             if self.window < 1:
                 raise ValueError("window must be at least 1")
-            if not 0.0 < self.null_quantile < 1.0:
-                raise ValueError("null_quantile must lie in (0, 1)")
+            # The bounds of Eiger2Config.__post_init__, which the run builds
+            # from these fields later; checked here so that a bad value fails
+            # before the matrix is prepared (M7 item A7c).
+            if not 0.5 < self.null_quantile < 1.0:
+                raise ValueError("null_quantile must lie in (0.5, 1)")
             if self.null_replicates < 1:
                 raise ValueError("null_replicates must be at least 1")
             if self.null_min_lag < 1:
                 raise ValueError("null_min_lag must be at least 1")
-            if self.min_paired_samples < 2:
-                raise ValueError("min_paired_samples must be at least 2")
+            if self.min_paired_samples < 3:
+                raise ValueError("min_paired_samples must be at least 3")
+            if not 0.0 <= self.min_paired_fraction <= 1.0:
+                raise ValueError("min_paired_fraction must lie in [0, 1]")
         elif not math.isfinite(self.cov_threshold):
             raise ValueError("cov_threshold must be finite")
 
@@ -1838,7 +1843,7 @@ def _call_coordinated_regions(
             all_finite(base) if config.mask_mode == "mask_fixed" else None
         )
         b_total = int(config.fdr_replicates)
-        workers = workers_for_run(execution, job, fast.threads, resolved)
+        workers = workers_for_run(execution, job, fast.effective_threads(), resolved)
         t1 = time.perf_counter()
         if workers > 1:
             resolved["permutation_runner"] = "workers"

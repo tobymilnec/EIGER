@@ -161,7 +161,8 @@ def test_wilcoxon_and_mwu_match_scipy():
     unpaired = _annotate(data, test="mwu", min_delta=0).table
     for i in range(0, N_REGIONS, 7):
         w = stats.wilcoxon(means[i, :8] - means[i, 8:], zero_method="wilcox")
-        u = stats.mannwhitneyu(means[i, :8], means[i, 8:], method="asymptotic")
+        # M7 B10-B14 item 8: exact at small n ("auto"), as scipy chooses
+        u = stats.mannwhitneyu(means[i, :8], means[i, 8:], method="auto")
         assert paired["pvalue"][i] == pytest.approx(w.pvalue)
         assert unpaired["pvalue"][i] == pytest.approx(u.pvalue)
 

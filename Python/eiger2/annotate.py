@@ -125,8 +125,8 @@ class AnnotateConfig:
         for name in ("min_cpg_frac", "min_samples_frac"):
             if not 0.0 <= getattr(self, name) <= 1.0:
                 raise ValueError(f"{name} must lie in [0, 1]")
-        if self.min_delta < 0:
-            raise ValueError("min_delta must be at least 0")
+        if not math.isfinite(self.min_delta) or self.min_delta < 0:
+            raise ValueError("min_delta must be a finite number of at least 0")
         if self.max_q is not None and not 0.0 < self.max_q <= 1.0:
             raise ValueError("max_q must lie in (0, 1]")
 
@@ -164,11 +164,19 @@ def benjamini_hochberg(pvalues: np.ndarray) -> np.ndarray:
     return q
 
 
-def _zero_variance(p: np.ndarray, se: np.ndarray, mean: np.ndarray) -> np.ndarray:
-    """The benchmark's rule (V3-18): se = 0 gives p = 1 if mean = 0, else 0."""
+def _is_zero(x: np.ndarray) -> np.ndarray:
+    """``|x| <= DELTA_ZERO``: float noise of a zero counts as zero (M7 B10-B14
+    item 2; a mean difference of 5.6e-17 is 0, not a significant effect)."""
 
-    zero = se == 0
-    return np.where(zero & (mean == 0), 1.0, np.where(zero, 0.0, p))
+    return np.abs(x) <= DELTA_ZERO
+
+
+def _zero_variance(p: np.ndarray, se: np.ndarray, mean: np.ndarray) -> np.ndarray:
+    """The benchmark's rule (V3-18): se = 0 gives p = 1 if mean = 0, else 0,
+    with "= 0" meaning within ``DELTA_ZERO``."""
+
+    zero = _is_zero(se)
+    return np.where(zero & _is_zero(mean), 1.0, np.where(zero, 0.0, p))
 
 
 def _paired_t(n, s1, s2):
@@ -197,7 +205,7 @@ def _welch(n1, m1, v1, n2, m2, v2):
 def _t_interval(estimate, se, df):
     with np.errstate(invalid="ignore"):
         half = stats.t.ppf(0.975, np.where(np.isfinite(df) & (df > 0), df, np.nan)) * se
-    half = np.where(se == 0, 0.0, half)
+    half = np.where(_is_zero(se), 0.0, half)
     return estimate - half, estimate + half
 
 
@@ -315,6 +323,13 @@ def _design(labels: pd.DataFrame, samples: list[str], config: AnnotateConfig,
                              f"({case_name}: {case.size}, {ref_name}: {ref.size})")
         return _Design(case, ref, False, 0, (int(case.size), int(ref.size)))
     case, ref, incomplete = [], [], 0
+    # A missing pair key (NaN, or blank as the CLI reads it) pairs nothing:
+    # each such sample counts as one incomplete pair, and two blanks are never
+    # paired with each other (M7 B10-B14 item 6).
+    key = rows[config.pair_column]
+    missing_key = key.isna() | (key.astype(str).str.strip() == "")
+    incomplete += int(missing_key.sum())
+    rows = rows[~missing_key.to_numpy()]
     for pair, group in rows.groupby(config.pair_column, sort=True):
         members = group.groupby("group")["sample"].apply(list).to_dict()
         if any(len(v) > 1 for v in members.values()):
@@ -440,7 +455,7 @@ def _scipy_loop(test, stage, design, rows):
     for i in rows:
         if design.paired:
             d = stage["diff"][i][stage["valid"][i]]
-            if np.all(d == 0):
+            if np.all(_is_zero(d)):
                 statistic[i], p[i], degenerate[i] = 0.0, 1.0, True
                 continue
             res = stats.wilcoxon(d, zero_method="wilcox")
@@ -451,7 +466,8 @@ def _scipy_loop(test, stage, design, rows):
             if np.ptp(np.r_[x, y]) == 0:
                 statistic[i], p[i], degenerate[i] = 0.0, 1.0, True
                 continue
-            res = stats.mannwhitneyu(x, y, method="asymptotic", use_continuity=True,
+            # "auto": exact at small n without ties (M7 B10-B14 item 8)
+            res = stats.mannwhitneyu(x, y, method="auto", use_continuity=True,
                                      alternative="two-sided")
         statistic[i], p[i] = float(res.statistic), float(res.pvalue)
     return statistic, p, degenerate
@@ -476,7 +492,7 @@ def _test(test: str, stage, design: _Design, testable: np.ndarray,
     out["ci_lower"], out["ci_upper"] = _t_interval(stage["delta"], se, df)
     if test in ("paired-t", "welch"):
         out["statistic"][rows], out["pvalue"][rows] = t[rows], p[rows]
-        out["degenerate"][rows] = se[rows] == 0
+        out["degenerate"][rows] = _is_zero(se[rows])
     elif test in ("wilcoxon", "mwu"):
         s, pp, deg = _scipy_loop(test, stage, design, rows)
         out["statistic"][rows], out["pvalue"][rows] = s[rows], pp[rows]
@@ -485,7 +501,7 @@ def _test(test: str, stage, design: _Design, testable: np.ndarray,
         matrix, kind, p_min = _permutation_matrix(design, config)
         out["statistic"][rows] = stage["delta"][rows]
         out["pvalue"] = _permutation_pvalues(stage, design, rows, matrix, kind)
-        out["degenerate"][rows] = se[rows] == 0
+        out["degenerate"][rows] = _is_zero(se[rows])
         out["p_min"] = p_min
         out["permutations"] = {"kind": kind, "n": int(matrix.shape[1]),
                                "seed": int(config.seed) if kind == "random" else None,
@@ -587,6 +603,13 @@ def annotate_regions(
     """Annotate ``regions`` (a ``regions.csv`` table) with a group contrast."""
 
     config.validate()
+    names = [str(s) for s in samples]
+    repeated = sorted({s for s in names if names.count(s) > 1})
+    if repeated:
+        # A name listed twice would silently select one of its columns
+        # (M7 B10-B14 item 7).
+        raise ValueError(f"the matrix lists sample names more than once: "
+                         f"{repeated[:5]}")
     counts: dict[str, Any] = {"input_regions": int(len(regions))}
     for name in ("region_id", "chr", "start", "end"):
         if name not in regions.columns:
@@ -663,6 +686,9 @@ def annotate_regions(
         prefix = ""
 
     result = _test(test, stage, val, family if disc is not None else assessable, config)
+    # A confidence interval only where the region is testable (M7 B10-B14 9).
+    result["ci_lower"] = np.where(testable, result["ci_lower"], np.nan)
+    result["ci_upper"] = np.where(testable, result["ci_upper"], np.nan)
     pvalue = np.where(family, result["pvalue"], np.nan)
     qvalue = benjamini_hochberg(pvalue)
 
@@ -697,9 +723,14 @@ def annotate_regions(
                          "samples: p- and q-values kept at the user's request "
                          "and labelled invalid_for_inference")
         else:
+            # Everything inferential goes, not only p and q (M7 B10-B14 5).
             table[f"{prefix}pvalue"] = np.nan
             table[f"{prefix}qvalue"] = np.nan
             table[f"{prefix}p_min_achievable"] = np.nan
+            table[f"{prefix}test"] = "not_tested"
+            table[f"{prefix}statistic"] = np.nan
+            table[f"{prefix}delta_ci_lower"] = np.nan
+            table[f"{prefix}delta_ci_upper"] = np.nan
             notes.append("labels derived from the data (--labels-source derived): "
                           "testing them on the samples they were derived from is "
                           "circular, so p- and q-values are left missing. Derive "
@@ -711,7 +742,8 @@ def annotate_regions(
         val_delta = stage["delta"]
         concordant = (assessable & (_sign(val_delta) == _sign(d["delta"]))
                       & (direction != "none"))
-        max_q = 0.05 if config.max_q is None else config.max_q
+        # None (--max-q 1) is no q filter here too (M7 B10-B14 item 3).
+        max_q = 1.0 if config.max_q is None else config.max_q
         replicated = family & concordant & (q <= max_q)
         table["sign_concordant"] = concordant
         table["replicated"] = replicated
@@ -729,7 +761,7 @@ def annotate_regions(
         f"discovery |delta_beta| >= {config.min_delta}" if disc is not None else
         "every assessable region of the selection, before the --min-delta filter"
     )
-    m = int(np.isfinite(pvalue).sum())
+    m = int(np.isfinite(table[f"{prefix}pvalue"].to_numpy(dtype=float)).sum())
     p_min = result["p_min"]
     if test == "permutation" and m and p_min * m > (config.max_q or 0.05):
         notes.append(f"permutation resolution: the smallest achievable p-value "
@@ -740,6 +772,13 @@ def annotate_regions(
         notes.append("annotating the samples used for calling: delta_beta is "
                      "inflated (winner's curse) and these results are not "
                      "replication; see the USER_GUIDE")
+    elif inference == INFERENCE_SELECTIVE:
+        # Two-stage mode tests the validation samples; if they were used for
+        # calling, replication is not independent (M7 B10-B14 item 4).
+        notes.append(f"{overlap} validation sample(s) were also used for "
+                     "calling: the validation delta_beta is inflated (winner's "
+                     "curse) and 'replicated' is not independent replication; "
+                     "see the USER_GUIDE")
 
     summary: dict[str, Any] = {
         "counts": {

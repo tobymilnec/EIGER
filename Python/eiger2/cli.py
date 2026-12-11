@@ -251,6 +251,54 @@ COORDINATE_NAMES = {
     "start", "pos", "position", "end", "stop",
     "strand", "cpg_index", "cpgindex", "index",
 }
+CHROMOSOME_NAMES = ("chr", "chrom", "chromosome", "seqnames")
+
+
+def _chromosome_column(path: Path, no_header: bool):
+    """The label of the chromosome column ``_standardise_locations`` will
+    use (column 0 without a header), read from the header row only."""
+
+    if no_header:
+        return 0
+    lower = {str(c).lower(): c for c in _read_table(path, nrows=0).columns}
+    return next((lower[c] for c in CHROMOSOME_NAMES if c in lower), None)
+
+
+def _text_chromosomes(frame: pd.DataFrame, path: Path, column, no_header: bool):
+    """Chromosome names exactly as written: a name pandas reads as missing
+    ("NA", ...) is read again as text (M7 items C16, C18d)."""
+
+    if column is None or column not in frame.columns or not frame[column].isna().any():
+        return frame
+    text = _read_table(path, header=None if no_header else "infer",
+                       usecols=[column], dtype=str, keep_default_na=False)
+    frame[column] = text[column].to_numpy()
+    return frame
+
+
+def _coordinate_like(values: pd.Series) -> bool:
+    """A column holds coordinates, not methylation values: text, or numbers
+    outside [0, 1]. All missing, or every value in [0, 1], could be a sample."""
+
+    numeric = pd.to_numeric(values, errors="coerce")
+    if (values.notna() & numeric.isna()).any():
+        return True
+    finite = numeric.dropna()
+    return bool(len(finite) and ((finite < -1e-9) | (finite > 1 + 1e-9)).any())
+
+
+def _ambiguous_columns(frame: pd.DataFrame, columns, option: str) -> None:
+    """Columns with a coordinate name that may hold a sample: an error, never a
+    silent drop (M7 item C18b)."""
+
+    ambiguous = [str(c) for c in columns if not _coordinate_like(frame[c])]
+    if ambiguous:
+        raise SystemExit(
+            f"[eiger2] error: {option} column(s) {ambiguous} have coordinate "
+            f"names ({', '.join(sorted(COORDINATE_NAMES))}) but hold values "
+            f"in [0, 1], so they may be samples. If they are samples, rename "
+            f"them; if they are coordinates, they must hold positions or text."
+        )
 
 
 def _standardise_locations(frame: pd.DataFrame, source: str) -> pd.DataFrame:
@@ -311,13 +359,38 @@ def load_matrix_file(
     kept in the same order.
     """
 
-    frame = _read_table(path, header=None if no_header else "infer")
+    chrom = _chromosome_column(path, no_header)
+    frame = _read_table(path, header=None if no_header else "infer",
+                        **({"dtype": {chrom: str}} if chrom is not None else {}))
+    frame = _text_chromosomes(frame, path, chrom, no_header)
     if no_header:
+        # chr, start, end, then samples. A third column that is not an end
+        # coordinate (or a CpG index) may be sample 0 of a two-column layout;
+        # it is never used as one silently (M7 item C18a).
+        if frame.shape[1] > 3:
+            third = pd.to_numeric(frame.iloc[:, 2], errors="coerce")
+            whole = third.notna().all() and bool((third == np.floor(third)).all())
+            if not whole or not _coordinate_like(frame.iloc[:, 2]):
+                raise SystemExit(
+                    f"[eiger2] error: --matrix {path} has no header row and its "
+                    f"third column is not an end coordinate (it holds missing, "
+                    f"fractional or [0, 1] values), so EIGER cannot tell whether "
+                    f"the file has two coordinate columns (chr, start) or three "
+                    f"(chr, start, end) before the samples. Add a header row "
+                    f"naming the columns, e.g. chr, start, end, then the sample "
+                    f"names."
+                )
         frame.columns = (
             ["chr", "start", "end"][: min(3, frame.shape[1])]
             + [f"S{i}" for i in range(max(0, frame.shape[1] - 3))]
         )
     locations = _standardise_locations(frame, str(path))
+    lower = {str(c).lower(): c for c in frame.columns}
+    used = {next(lower[c] for c in CHROMOSOME_NAMES if c in lower),
+            next(lower[c] for c in ("start", "pos", "position") if c in lower)}
+    _ambiguous_columns(frame, [c for c in frame.columns
+                               if str(c).lower() in COORDINATE_NAMES and c not in used],
+                       "--matrix")
     sample_columns = [
         c for c in frame.columns if str(c).lower() not in COORDINATE_NAMES
     ]
@@ -335,7 +408,12 @@ def load_matrix_file(
 def _load_locations(path: Path, no_header: bool = False) -> pd.DataFrame:
     """``--locations`` read and standardised to ``chr/start/end``."""
 
-    raw = _read_table(path, header=None if no_header else "infer")
+    # Chromosome names as text, "NA" included: pandas would read 1, 2, NA as
+    # 1.0, 2.0 and NaN (M7 item C18d).
+    chrom = _chromosome_column(path, no_header)
+    raw = _read_table(path, header=None if no_header else "infer",
+                      keep_default_na=False,
+                      **({"dtype": {chrom: str}} if chrom is not None else {}))
     if no_header:
         raw.columns = ["chr", "start", "end"][: raw.shape[1]] + list(
             raw.columns[3:]
@@ -389,9 +467,14 @@ def load_inputs(
     betas = _read_table(betas_path)
     locations = _load_locations(locations_path, locations_no_header)
 
-    # drop any coordinate columns that leaked into the matrix
+    # Drop coordinate columns that leaked into the matrix, but only those that
+    # hold coordinates, and say so; one that may be a sample is an error
+    # (M7 item C18b).
     drop = [c for c in betas.columns if str(c).lower() in COORDINATE_NAMES]
     if drop:
+        _ambiguous_columns(betas, drop, "--betas")
+        print(f"[eiger2] note: --betas column(s) {[str(c) for c in drop]} hold "
+              f"coordinates, not samples; they are ignored", file=sys.stderr)
         betas = betas.drop(columns=drop)
 
     if len(betas) != len(locations):
@@ -648,6 +731,19 @@ def command_call(args: argparse.Namespace) -> int:
     say = (lambda _m: None) if args.quiet else (
         lambda m: print(f"[eiger2] {m}", file=sys.stderr, flush=True)
     )
+    # The inputs are hashed, and a convert record is read, before the compute:
+    # a file changed or removed during a long run cannot then cost the run its
+    # manifest, and a damaged record is reported in it (M7 item C18g).
+    try:
+        digests = {p: _sha256(p) for p in input_paths}
+    except OSError as exc:
+        print(f"[eiger2] error: cannot read an input to hash it: {exc}",
+              file=sys.stderr)
+        return 1
+    try:
+        provenance = converted_from(digests)
+    except ConvertError as exc:
+        provenance = {"error": str(exc)}
 
     started = time.perf_counter()
     try:
@@ -682,11 +778,6 @@ def command_call(args: argparse.Namespace) -> int:
         written.append("null_region_scores.npz")
     written.append("run_manifest.json")
 
-    digests = {p: _sha256(p) for p in input_paths}
-    try:
-        provenance = converted_from(digests)
-    except ConvertError as exc:
-        provenance = {"error": str(exc)}
     manifest = {
         "run_schema": run.manifest["run_schema"],
         "software_version": __version__,
@@ -926,7 +1017,12 @@ def command_convert(args: argparse.Namespace) -> int:
     roles = ["matrix", "samples", "locations", "record"]
     if args.codes:
         roles += ["codes", "lut"]
+    # Codes of an earlier conversion would not match the new matrix: they are
+    # refused like any other file, and removed with --force (M7 item C18d).
+    stale = [] if args.codes else [paths[r] for r in ("codes", "lut")
+                                   if paths[r].exists()]
     existing = [str(paths[role]) for role in roles if paths[role].exists()]
+    existing += [str(path) for path in stale]
     if existing and not args.force:
         raise SystemExit(f"[eiger2] error: would overwrite {', '.join(existing)}; "
                          f"pass --force to replace")
@@ -946,6 +1042,8 @@ def command_convert(args: argparse.Namespace) -> int:
         codes, lut = result
 
     paths["matrix"].parent.mkdir(parents=True, exist_ok=True)
+    for path in stale:
+        path.unlink(missing_ok=True)
     np.save(paths["matrix"], stored)
     write_samples(paths["samples"], samples)
     locations.to_csv(paths["locations"], sep="\t", index=False)
@@ -1077,6 +1175,18 @@ def _selected_rows(frame: pd.DataFrame) -> pd.DataFrame:
     return frame
 
 
+def _read_regions(path: Path) -> pd.DataFrame:
+    """A ``regions.csv`` with ``chr`` as text: numeric-only chromosomes
+    would otherwise not match the same names in a file that also has X
+    (M7 item C16)."""
+
+    frame = pd.read_csv(path, dtype={"chr": str})
+    if "chr" in frame.columns and frame["chr"].isna().any():
+        frame["chr"] = pd.read_csv(path, usecols=["chr"], dtype=str,
+                                   keep_default_na=False)["chr"].to_numpy()
+    return frame
+
+
 def command_compare(args: argparse.Namespace) -> int:
     """Overlap of the selected regions of two existing ``regions.csv`` files."""
 
@@ -1088,8 +1198,8 @@ def command_compare(args: argparse.Namespace) -> int:
         )
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    a = pd.read_csv(args.regions_a)
-    b = pd.read_csv(args.regions_b)
+    a = _read_regions(Path(args.regions_a))
+    b = _read_regions(Path(args.regions_b))
     if not args.all_candidates:
         a, b = _selected_rows(a), _selected_rows(b)
     summary = _overlap_summary(a, b, args.label_a, args.label_b)
@@ -1397,6 +1507,11 @@ def build_parser() -> argparse.ArgumentParser:
                       action="store_true", help="the coordinate file has no header")
     a_in.add_argument("--samples", help="with a .npy --betas: its sample list")
     a_in.add_argument("--lut", help="with uint8 codes as --betas: X.lut.npy")
+    a_in.add_argument("--storage-dtype", dest="storage_dtype",
+                      choices=["float64", "float32"], default="float64",
+                      help="with a .npy --betas: 'float32' reads a float32 "
+                           "matrix (or a float32 --lut) as stored; values are "
+                           "averaged in float64 (default float64)")
     a_in.add_argument("--coordinate-system", dest="coordinate_system",
                       choices=list(COORDINATE_SYSTEMS), default="unspecified",
                       help="what the matrix coordinates mean (default: as the "

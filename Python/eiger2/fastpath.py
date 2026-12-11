@@ -509,29 +509,44 @@ def _load(use_cache: bool = True) -> dict[str, Any]:
                     cached = None
             except (OSError, ValueError):
                 cached = None
+        # The cache records which checks ran ("run") and which could not
+        # ("skipped": the legacy reference, functions/processing, needs
+        # scikit-learn, which a [fast]-only install lacks). A skipped check
+        # that has become possible since is re-run, never taken from the
+        # cache (M7 item A5). A record without "checks" ran every check.
+        reference = None
+        if cached is not None:
+            skipped = [name for name, how in (cached.get("checks") or {}).items()
+                       if how != "run"]
+            if skipped:
+                reference = _legacy_reference()
+                if reference is not None:
+                    cached = None
         if cached is not None:
             verdicts = cached["kernels"]
             source = "cache"
         else:
+            if reference is None:
+                reference = _legacy_reference()
+            checks = dict.fromkeys(KERNELS, "run")
+            if reference is None:
+                checks["legacy_covariance"] = "skipped"
             try:
-                verdicts = _selftest_kernels(_kernels, _legacy_reference())
+                verdicts = _selftest_kernels(_kernels, reference)
             except Exception as exc:  # a crash is a failure, not a pass
                 why = f"self-test raised {type(exc).__name__}: {exc}"
                 verdicts = {name: {"status": "failed", "reason": why, "cases": 0}
                             for name in KERNELS}
             source = "run"
-            # Cache only a complete verdict; a missing legacy reference is an
-            # environment fact that may change, so it is re-checked each time.
-            if not any("not importable" in v.get("reason", "")
-                       for v in verdicts.values()):
-                try:
-                    cache_file.parent.mkdir(parents=True, exist_ok=True)
-                    tmp = cache_file.with_suffix(f".tmp{os.getpid()}")
-                    tmp.write_text(json.dumps({"key": key, "kernels": verdicts},
-                                              indent=1, sort_keys=True))
-                    os.replace(tmp, cache_file)
-                except OSError:
-                    pass
+            try:
+                cache_file.parent.mkdir(parents=True, exist_ok=True)
+                tmp = cache_file.with_suffix(f".tmp{os.getpid()}")
+                tmp.write_text(json.dumps({"key": key, "kernels": verdicts,
+                                           "checks": checks},
+                                          indent=1, sort_keys=True))
+                os.replace(tmp, cache_file)
+            except OSError:
+                pass
         state["selftest"] = verdicts
         state["selftest_meta"] = {"source": source, "key_sha256": digest,
                                   "cache_file": str(cache_file),

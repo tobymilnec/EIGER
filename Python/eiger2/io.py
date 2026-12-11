@@ -146,7 +146,9 @@ def build_cpg_reference(
     """
 
     files = [Path(f) for f in cov_files]
-    allowed = set(chromosomes) if chromosomes else None
+    # The filter is normalised like the files' names ("chr1" == "1"; M7 C15).
+    allowed = ({_normalise_chromosome(c) for c in chromosomes}
+               if chromosomes else None)
     names: list[str] = sorted(allowed) if allowed else []
     lookup = {name: index for index, name in enumerate(names)}
     merged = np.empty(0, dtype=np.int64)
@@ -158,7 +160,9 @@ def build_cpg_reference(
             frame = _read_cov(path, usecols=(0, 1))
             if allowed is not None:
                 frame = frame[frame["chrom"].isin(allowed)]
-            elif not names:
+            else:
+                # Every file, not only the first: a chromosome first seen in a
+                # later file gets its own name (M7 item C15).
                 for chrom in frame["chrom"].unique():
                     if chrom not in lookup:
                         lookup[chrom] = len(names)
@@ -174,7 +178,30 @@ def build_cpg_reference(
                 f"/{len(files)} files, {merged.size:,} CpGs",
                 flush=True,
             )
+    if merged.size == 0:
+        wanted = ("any chromosome" if allowed is None
+                  else f"chromosomes {sorted(allowed)}")
+        raise ValueError(f"no CpG of {wanted} was found in the {len(files)} "
+                         f"coverage file(s); check the chromosome names")
     return CpGReference(merged >> 32, names, merged & 0xFFFFFFFF)
+
+
+def _clip_counts(meth: np.ndarray, total: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Counts that fit uint16. A total above 65535 is scaled down to 65535
+    with the methylated count scaled by the same factor and rounded, so the
+    methylated fraction is kept to within 1 / 65535 (M7 item C15d); clipping
+    the total alone would raise the fraction."""
+
+    meth = np.asarray(meth, dtype=np.float64)
+    total = np.asarray(total, dtype=np.float64)
+    over = total > _COUNT_MAX
+    if over.any():
+        meth = meth.copy()
+        total = total.copy()
+        meth[over] = np.floor(meth[over] * (_COUNT_MAX / total[over]) + 0.5)
+        total[over] = _COUNT_MAX
+    meth = np.clip(meth, 0, total)
+    return meth, np.clip(total, 0, _COUNT_MAX)
 
 
 def convert_cov_files(
@@ -188,7 +215,8 @@ def convert_cov_files(
 ) -> list[Path]:
     """Write one uint16 ``(n_cpg, 2)`` array per sample: [methylated, total].
 
-    Counts are clipped at 65535, which is far above any real WGBS depth. Missing
+    A depth above 65535 (far above any real WGBS depth) is scaled down to
+    65535 with the methylated count scaled alike, keeping the fraction. Missing
     CpGs get total = 0, which is how downstream code recognises them.
     """
 
@@ -212,18 +240,16 @@ def convert_cov_files(
         rows = reference.index_of(keys)
         keep = rows >= 0
         counts = np.zeros((len(reference), 2), dtype=np.uint16)
-        meth = np.clip(frame["meth"].to_numpy()[keep], 0, _COUNT_MAX)
-        total = np.clip(
-            (frame["meth"].to_numpy() + frame["unmeth"].to_numpy())[keep],
-            0,
-            _COUNT_MAX,
-        )
+        meth = frame["meth"].to_numpy()[keep].astype(np.int64)
+        total = (frame["meth"].to_numpy().astype(np.int64)
+                 + frame["unmeth"].to_numpy())[keep]
         target_rows = rows[keep]
         # Bismark writes one row per CpG, so direct assignment is correct and
         # roughly 100x faster than np.add.at. Only fall back to the buffered
         # accumulate if the file really does contain duplicate positions (e.g.
         # both strands reported separately).
         if np.unique(target_rows).size == target_rows.size:
+            meth, total = _clip_counts(meth, total)
             counts[target_rows, 0] = meth.astype(np.uint16)
             counts[target_rows, 1] = total.astype(np.uint16)
         else:
@@ -233,8 +259,9 @@ def convert_cov_files(
             summed_total = np.bincount(
                 target_rows, weights=total, minlength=len(reference)
             )
-            counts[:, 0] = np.clip(summed_meth, 0, _COUNT_MAX).astype(np.uint16)
-            counts[:, 1] = np.clip(summed_total, 0, _COUNT_MAX).astype(np.uint16)
+            summed_meth, summed_total = _clip_counts(summed_meth, summed_total)
+            counts[:, 0] = summed_meth.astype(np.uint16)
+            counts[:, 1] = summed_total.astype(np.uint16)
         np.save(target, counts)
         if progress:
             print(

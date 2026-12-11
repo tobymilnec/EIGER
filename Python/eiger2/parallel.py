@@ -339,7 +339,8 @@ def children_cpu_seconds() -> float:
 
 
 def _memmap_root(array: np.ndarray):
-    """The read-only ``np.memmap`` that ``array`` is exactly, or None."""
+    """The read-only (``mode="r"``) ``np.memmap`` that ``array`` is exactly,
+    or None."""
 
     import mmap
 
@@ -351,6 +352,11 @@ def _memmap_root(array: np.ndarray):
         if not isinstance(node, np.ndarray):
             return None
     if node is None or not getattr(node, "filename", None):
+        return None
+    # Only a read-only map holds what is in the file. A copy-on-write map
+    # ("c") may hold changes the file does not, and a worker re-opening the
+    # file would scan other values than the parent (M7 item A1).
+    if getattr(node, "mode", None) != "r":
         return None
     same = (array.shape == node.shape and array.dtype == node.dtype
             and array.flags.c_contiguous and node.flags.c_contiguous
@@ -697,8 +703,7 @@ def run_in_workers(job, *, workers: int, execution, say, resolved: dict):
     shortcut = (job.config.mask_mode == "values_with_mask") or bool(job.all_observed)
     info: dict[str, Any] = {"start_method": "spawn", "workers": workers}
     resolved["worker_run"] = info
-    tmp = Path(tempfile.mkdtemp(prefix="eiger2-workers-",
-                                dir=execution.temp_dir or None))
+    tmp: Path | None = None
     executor = None
     progress = _Progress(say, b_total)
     results: dict[int, dict] = {}
@@ -711,14 +716,19 @@ def run_in_workers(job, *, workers: int, execution, say, resolved: dict):
             "FDR is reported for an incomplete set of permutation scans"
         )
 
+    def died(b: int, exc: BaseException) -> PermutationScanError:
+        return permutation_failed(b, b_total, RuntimeError(
+            f"a worker process died ({exc}); the most likely cause is that the "
+            f"operating system killed it for lack of memory (out of memory). "
+            f"Run with fewer --workers, or request more memory"))
+
     def collect(done) -> None:
         for future in done:
             b = futures.pop(future)
             try:
                 reply = future.result()
             except BrokenProcessPool as exc:
-                raise permutation_failed(b, b_total, RuntimeError(
-                    f"a worker process died ({exc})")) from exc
+                raise died(b, exc) from exc
             except Exception as exc:  # noqa: BLE001
                 raise permutation_failed(b, b_total, exc) from exc
             if "error" in reply:
@@ -731,6 +741,10 @@ def run_in_workers(job, *, workers: int, execution, say, resolved: dict):
     guard = _SigtermCleanup(info)
     with guard:
         try:
+            # Inside the guarded block, so that any failure after it removes
+            # it (M7 item A3).
+            tmp = Path(tempfile.mkdtemp(prefix="eiger2-workers-",
+                                        dir=execution.temp_dir or None))
             spec = {
                 "matrix": _share_matrix(job.base, tmp, info),
                 "frame_path": os.fspath(tmp / "frame.pickle"),
@@ -763,7 +777,14 @@ def run_in_workers(job, *, workers: int, execution, say, resolved: dict):
                 t0 = time.perf_counter()
                 for b in range(1, b_total + 1):
                     states.append(rng.bit_generator.state)
-                    futures[executor.submit(_scan_task, b, states[-1])] = b
+                    try:
+                        future = executor.submit(_scan_task, b, states[-1])
+                    except BrokenProcessPool as exc:
+                        # A worker died while the parent was still recording
+                        # (M7 item A2): the same error as a dead worker's
+                        # result, not a raw traceback.
+                        raise died(b, exc) from exc
+                    futures[future] = b
                     advance_one_permutation(rng, n_rows, n_cols, shortcut)
                     collect([f for f in list(futures) if f.done()])
                 states.append(rng.bit_generator.state)
@@ -793,7 +814,8 @@ def run_in_workers(job, *, workers: int, execution, say, resolved: dict):
                     executor.shutdown(wait=True, cancel_futures=True)
                 else:
                     executor.shutdown(wait=True)
-            shutil.rmtree(tmp, ignore_errors=True)
+            if tmp is not None:
+                shutil.rmtree(tmp, ignore_errors=True)
 
     # Every worker's generator must end where the next permutation starts.
     mismatched = [b for b in range(1, b_total + 1)

@@ -262,19 +262,25 @@ def converted_from(read: dict[Path, str]) -> dict | None:
         record = json.loads(record_path.read_text())
     except (OSError, json.JSONDecodeError) as exc:
         raise ConvertError(f"{record_path} cannot be read: {exc}") from None
-    if record.get("format") != CONVERT_FORMAT:
+    if not isinstance(record, dict) or record.get("format") != CONVERT_FORMAT:
         raise ConvertError(f"{record_path} is not an eiger2 convert record")
-    written = {Path(entry["file"]).name: entry["sha256"]
-               for entry in record.get("outputs", {}).values()}
-    verified = {
-        path.name: written[path.name] == digest
-        for path, digest in read.items()
-        if path.parent.resolve() == record_path.parent.resolve()
-        and path.name in written
-    }
-    return {
-        "record": {"path": str(record_path), "sha256": _sha256(record_path)},
-        "source_files": record["source"]["files"],
-        "storage_dtype": record["storage_dtype"],
-        "verified": verified,
-    }
+    try:
+        written = {Path(entry["file"]).name: entry["sha256"]
+                   for entry in record.get("outputs", {}).values()}
+        verified = {
+            path.name: written[path.name] == digest
+            for path, digest in read.items()
+            if path.parent.resolve() == record_path.parent.resolve()
+            and path.name in written
+        }
+        return {
+            "record": {"path": str(record_path), "sha256": _sha256(record_path)},
+            "source_files": record["source"]["files"],
+            "storage_dtype": record["storage_dtype"],
+            "verified": verified,
+        }
+    except (KeyError, TypeError, AttributeError, ValueError, OSError) as exc:
+        # A damaged record is reported in the run manifest, never raised
+        # (M7 item C18g).
+        raise ConvertError(f"{record_path} is incomplete or malformed "
+                           f"({type(exc).__name__}: {exc})") from None
