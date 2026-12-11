@@ -167,4 +167,9 @@ all output columns and manifest fields, the method, its assumptions,
 ## Citation and license
 
 If you use EIGER, please cite the software (see [CITATION.cff](CITATION.cff)).
+Results from `--legacy` (mode `adj`) reproduce the caller used in
+Milne-Clark T. et al., *Epigenetic Drivers of Localised Prostate Cancers
+Reveal Neuronal and Microenvironmental Reprogramming and Inform Liquid Biopsy
+Biomarkers* (preprint, [SSRN 6121766](https://papers.ssrn.com/sol3/papers.cfm?abstract_id=6121766)),
+which used EIGER v2.2.0 ([doi:10.5281/zenodo.24943135](https://doi.org/10.5281/zenodo.24943135)).
 MIT licensed: see [LICENSE](LICENSE).

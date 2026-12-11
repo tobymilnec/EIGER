@@ -738,10 +738,19 @@ profile names `newer` and `legacy`, the `caller` column, the `EIGER2_` and
 ## Reproducing the original EIGER caller
 
 `--legacy` runs the original EIGER caller: the covariance of adjacent CpGs
-with the 2023 code, first used in **[CITATION TO BE ADDED BY THE AUTHOR
-BEFORE RELEASE: P1 decision D7]**. It is supported permanently. It stays an
-alias of `--mode adj`, prints no deprecation note, and will not be removed or
-renamed.
+with the 2023 code. It is the caller used for all analyses in
+
+> Milne-Clark T. et al. Epigenetic Drivers of Localised Prostate Cancers
+> Reveal Neuronal and Microenvironmental Reprogramming and Inform Liquid
+> Biopsy Biomarkers. Preprint, SSRN abstract 6121766:
+> <https://papers.ssrn.com/sol3/papers.cfm?abstract_id=6121766>
+
+which ran EIGER v2.2.0 with `--legacy`. That release is archived on Zenodo:
+EIGER v2.2.0, [doi:10.5281/zenodo.24943135](https://doi.org/10.5281/zenodo.24943135).
+v2.2.0 also contains mode `win`, which that paper does not use.
+
+`--legacy` is supported permanently. It stays an alias of `--mode adj`,
+prints no deprecation note, and will not be removed or renamed.
 
 It gives the same regions as v2.2.0. In the same environment,
 `regions.csv`, `discoveries.csv` and `permutations.csv` of `--legacy`,
