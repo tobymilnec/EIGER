@@ -68,11 +68,31 @@ CENTRE_BLOCK_ROWS: int | None = None
 #: bits below roughly 10^5 elements -- so blocks are kept large.
 LOADING_BLOCK_ROWS = 65_536
 LOADING_MIN_BLOCK_BYTES = 1 << 25
-#: The blocked loadings are used only after a self-test: every block offset of
-#: the run, including the overlapping last block's, computed on the first
-#: ``LOADING_SELFTEST_BLOCKS * M`` rows must equal those rows of one call on
-#: all of them. Matrices with at most that many rows are never blocked.
+#: Matrices with at most ``LOADING_SELFTEST_BLOCKS * M`` rows are never
+#: blocked. Above that the loadings are always blocked (P1 M6 fix, Path T),
+#: after a self-test whose verdict is recorded: every block offset of the
+#: run, including the overlapping last block's, computed on a window of that
+#: many informative rows must equal those rows of one call on the window.
 LOADING_SELFTEST_BLOCKS = 4
+#: What a run's ``CentredRows.report`` says about blocked loadings (P1 M6 fix,
+#: Path T). The self-test compares blocks with one call on a window of
+#: ``LOADING_SELFTEST_BLOCKS * M`` informative rows, not with one call on the whole
+#: matrix, which a low-memory run never holds: a passed self-test is
+#: therefore recorded, not taken as proof. On macOS arm64 (Accelerate) blocks
+#: that pass it have matched the whole call in every case tested; on Linux
+#: x86-64 (OpenBLAS) some differ in the last bits.
+LOADING_BLOCKED_BOUND = 1e-12
+LOADING_BLOCKED_NOTE = (
+    "blocked loadings were self-tested against one call on a {window}-row "
+    "window of informative rows only (see self_test); identity to one call "
+    "on the whole matrix (v2.2.0's axis loadings) "
+    "is not verified on this machine. Tested on macOS arm64 (Accelerate): "
+    "identical. Elsewhere the axis_* columns and the manifest's axis block may "
+    "differ from v2.2.0 in the last bits: max |difference| <= 1e-12 x max "
+    "|loading| in every tested case, with the same kept/deflated verdicts; a "
+    "candidate axis whose loading_concentration is within rounding of the "
+    "cutoff could change verdict"
+)
 
 
 @dataclass(frozen=True)
@@ -290,12 +310,15 @@ class CentredRows:
     loadings in row blocks of ``LOADING_BLOCK_ROWS``: memory ``n_rows x K``
     instead of ``n_rows x n_samples``.
 
-    gemm results can depend on the call's shape, so blocks are used only when
-    a self-test on this run's data and directions finds every block offset
-    identical to one call on ``LOADING_SELFTEST_BLOCKS`` blocks' rows.
-    Otherwise -- and for any matrix of at most that many rows -- the loadings
-    come from one call on the whole filled matrix, as in v2.2.0. ``report``
-    says which happened.
+    gemm results can depend on the call's shape. A matrix of at most
+    ``LOADING_SELFTEST_BLOCKS`` blocks' rows gets one call on the whole filled
+    matrix, as in v2.2.0. A larger one is always computed in blocks (P1 M6
+    fix, Path T: the author's priority is memory), after a self-test on this
+    run's directions and a window of informative rows; its verdict
+    (``passed``, ``failed`` or ``inconclusive``) is recorded in ``report``,
+    with ``verified_identical_to_one_call``, which is never true for blocked
+    loadings: the window is not the whole matrix (see
+    ``LOADING_BLOCKED_NOTE``).
     """
 
     def __init__(self, matrix: np.ndarray, *, block_rows: int | None = None):
@@ -340,43 +363,85 @@ class CentredRows:
         m = self.block_rows
         return list(range(0, n_rows - m, m)) + [n_rows - m]
 
+    def _informative_window(self, n_window: int) -> tuple[np.ndarray | None, int]:
+        """The first ``n_window`` informative filled rows, gathered in order.
+
+        A row is informative when at least half its samples (and at least 2)
+        are nonzero after centring and gap-filling. All-missing, constant and
+        one-sample rows are exact zero rows, which give the same bits under
+        any summation order, so a window made of them would pass whatever
+        the BLAS does. Memory: the ``n_window``-row window plus one block.
+        Returns ``(None, n_found)`` when the matrix has fewer such rows.
+        """
+
+        n_rows, n_cols = self.shape
+        need = max(2, -(-n_cols // 2))
+        window = np.empty((n_window, n_cols), dtype=float)
+        found = 0
+        for start in range(0, n_rows, self.block_rows):
+            block = self._filled(start, min(start + self.block_rows, n_rows))
+            keep = block[np.count_nonzero(block, axis=1) >= need]
+            take = min(keep.shape[0], n_window - found)
+            window[found:found + take] = keep[:take]
+            found += take
+            if found == n_window:
+                return window, found
+        return None, found
+
     def loadings(self, directions: np.ndarray) -> np.ndarray:
-        """``filled @ directions.T`` for the whole matrix, as v2.2.0 computes it."""
+        """``filled @ directions.T`` for the whole matrix, as v2.2.0 computes it.
+
+        Up to ``LOADING_SELFTEST_BLOCKS`` blocks of rows: one call, v2.2.0's
+        bits. Above that: always row blocks (P1 M6 fix, Path T; the author's
+        priority is memory), with the self-test's verdict recorded in
+        ``report`` -- ``passed``, ``failed`` or ``inconclusive`` (too few
+        informative rows for a window) -- and never treated as proof of
+        identity to one whole call.
+        """
 
         n_rows, m = self.shape[0], self.block_rows
         test_rows = LOADING_SELFTEST_BLOCKS * m
         if n_rows <= test_rows:
             self.report = {"method": "whole", "block_rows": m,
-                           "self_test": "not_needed"}
+                           "self_test": "not_needed",
+                           "verified_identical_to_one_call": True}
             return self._product(self._filled_whole(), directions)
         # Self-test: a fresh M-row array, as every block is, against the same
-        # rows inside one call on the window, at each block offset of the
-        # window and at the last block's offset modulo M.
-        window = self._filled(0, test_rows)
-        reference = self._product(window, directions)
-        last = (n_rows - m) % m
-        offsets = sorted({*range(0, test_rows, m), *([last] if last else [])})
-        failed = [o for o in offsets
-                  if self._product(window[o:o + m].copy(), directions).tobytes()
-                  != reference[o:o + m].tobytes()]
-        del window, reference
-        if failed:
-            self.report = {
-                "method": "whole_after_self_test",
-                "block_rows": m,
-                "self_test": "failed",
-                "reason": f"blocks of {m} rows at offsets {failed} differ from "
-                          f"one {test_rows}-row call; using one call on the "
-                          f"whole matrix (v2.2.0's memory)",
-            }
-            return self._product(self._filled_whole(), directions)
+        # rows inside one call on a window of informative rows, at each block
+        # offset of the window and at the last block's offset modulo M.
+        window, found = self._informative_window(test_rows)
+        reason = None
+        if window is None:
+            verdict = "inconclusive"
+            reason = (f"only {found} informative rows (at least half the samples "
+                      f"nonzero after centring) for a {test_rows}-row self-test "
+                      f"window; blocks not tested")
+        else:
+            reference = self._product(window, directions)
+            last = (n_rows - m) % m
+            offsets = sorted({*range(0, test_rows, m), *([last] if last else [])})
+            failed = [o for o in offsets
+                      if self._product(window[o:o + m].copy(), directions).tobytes()
+                      != reference[o:o + m].tobytes()]
+            del reference
+            verdict = "failed" if failed else "passed"
+            if failed:
+                reason = (f"blocks of {m} rows at offsets {failed} differ from one "
+                          f"{test_rows}-row call on the self-test window")
+        del window
         out = np.empty((n_rows, directions.shape[0]), dtype=float)
         starts = self._starts(n_rows)
         for start in starts:
             out[start:start + m] = self._product(self._filled(start, start + m),
                                                  directions)
         self.report = {"method": "blocked", "block_rows": m,
-                       "n_blocks": len(starts), "self_test": "passed"}
+                       "n_blocks": len(starts), "self_test": verdict,
+                       "self_test_window_rows": test_rows,
+                       "verified_identical_to_one_call": False,
+                       "blocked_relative_bound": LOADING_BLOCKED_BOUND,
+                       "note": LOADING_BLOCKED_NOTE.format(window=test_rows)}
+        if reason:
+            self.report["reason"] = reason + "; blocked loadings kept (memory)"
         return out
 
     def loading_concentration(self, directions: np.ndarray,

@@ -9,9 +9,40 @@ All notable changes to EIGER. The format follows
 **Results unchanged from 2.2.0 and 2.3.0.** For the same inputs and options,
 `regions.csv`, `discoveries.csv` and `permutations.csv` are byte-identical to
 v2.2.0 run in the same environment, with the compiled kernels on or off and
-at every `--threads` and `--workers` count. `--legacy` (alias of
-`--mode adj`) is locked to v2.2.0's bytes by a frozen golden set
-(`tests/test_legacy_lock.py`).
+at every `--threads` and `--workers` count, **except the descriptive `axis_*`
+columns and the manifest's axis block where the BLAS library is not
+row-block invariant** (next paragraph). `--legacy` (alias of `--mode adj`) is
+locked to v2.2.0's bytes by a frozen golden set (`tests/test_legacy_lock.py`).
+
+**Axis annotations on Linux (found by this release's first Linux CI run).**
+Since 2.3.0 the axis step computes its loadings in row blocks instead of
+holding a second copy of the matrix (about 21 GB at genome scale). A
+self-test checks the blocks against one call on the first rows only. On
+macOS arm64 (Accelerate) blocks that pass it matched one whole call in every
+tested case, so the `axis_*` columns are byte-identical to v2.2.0 there. On
+Linux x86-64 (OpenBLAS; AMD EPYC and Intel Xeon CI runners) some blocks pass
+it and still differ from one whole call in the last bits: the largest
+relative difference measured was 2.8e-16 of the largest loading (bound
+tested: 1e-12), and no kept/deflated axis verdict changed in any measured
+case. A candidate axis whose `loading_concentration` sits within rounding of
+the cutoff could change verdict, and with it the `axis_*` columns. Regions,
+scores, q-values, selections, the non-axis columns and `permutations.csv` do
+not depend on the axis step and stay byte-identical everywhere. The manifest
+says which applies to a run: `memory.paths.axis_loadings` records the
+method, the self-test verdict and `verified_identical_to_one_call` (`false`
+for blocked loadings, with a note). `--axis-annotations off` skips the step.
+
+### Changed (axis loadings, memory)
+
+- The blocked axis loadings no longer fall back to one call on the whole
+  filled matrix when their self-test fails (2.3.0 did, at v2.2.0's memory);
+  the verdict is recorded instead. On macOS this changes the last bits of the
+  `axis_*` columns only for runs whose self-test fails (seen with a single
+  candidate axis); the tested cohort runs (CPGEA chr21 at n = 100 and 374,
+  and the n = 100 genome) are byte-identical to v2.2.0.
+- The self-test window is built from informative rows. A window of
+  all-missing, constant or one-sample rows (zero rows after centring) used to
+  pass whatever the BLAS did; such a run now reports `inconclusive`.
 
 **Faster, and smaller at genome scale.** Measured on one Apple M3 Max
 (16 cores, 64 GB), isolated runs, median of 3 after a discarded warm-up, with

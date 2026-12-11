@@ -365,7 +365,8 @@ def main(argv=None):
         "production_self_test_blind": [
             {k: c[k] for k in ("group", "n_rows", "n_samples", "dtype", "k")}
             for c in production
-            if c["report"].get("method") == "blocked" and not c["equal"]],
+            if c["report"].get("method") == "blocked"
+            and c["report"].get("self_test") == "passed" and not c["equal"]],
         "summary": summary,
         "skipped": skipped,
         "seconds": round(time.perf_counter() - started, 1),

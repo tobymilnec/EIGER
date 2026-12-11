@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import platform
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -31,6 +32,7 @@ from eiger2.coordination import LEGACY, NEWER, scan_by_chromosome  # noqa: E402
 from eiger2.core import (  # noqa: E402
     CentredRows,
     Eiger2Config,
+    _concentration_from_loadings,
     _fill_rows,
     _loading_concentration,
     centre_cpgs,
@@ -101,8 +103,44 @@ def test_thinned_rows_are_the_v220_rows(monkeypatch, dtype, stride):
 
 
 #: A run either blocks (self-test passed) or falls back to one call; which
-#: one depends on the BLAS, the result never does.
+#: one depends on the BLAS.
 BLOCKED = ("blocked", "whole_after_self_test")
+
+#: Path T bound (P1 M6 fix; author decision 2026-12-11, DECISIONS.md). The
+#: self-test compares blocks with one call on its window, not on the whole
+#: matrix, and on Linux x86-64 / OpenBLAS (GitHub CI runs 48803620930 and
+#: 48830913260; AMD EPYC 7763 and Intel Xeon Platinum 8573C) blocks that pass
+#: it can differ from the whole call in the last bits: max relative
+#: difference measured 2.8e-16 for the shipped layout, 8.2e-16 for any probed
+#: layout (``tools/blas_block_probe.py``). Where blocks are not known to be
+#: exact, blocked loadings must lie within this bound of one whole call and
+#: give the same kept/deflated verdicts. One call (``whole``,
+#: ``whole_after_self_test``) must always be byte-equal.
+LOADING_RELATIVE_BOUND = 1e-12
+#: Where blocked loadings that pass the self-test have been byte-equal to one
+#: whole call in every tested case: macOS arm64 with Accelerate (P1 M6 fix,
+#: ``04_paper1/m6_fix/probe_mac_*.json``). Byte equality is asserted there,
+#: and only for a ``passed`` verdict (a window of informative rows); a
+#: ``failed`` or ``inconclusive`` verdict keeps the blocks (Path T), which are
+#: then held to the bound.
+BLOCKS_EXACT_HERE = sys.platform == "darwin" and platform.machine() == "arm64"
+
+
+def _assert_one_call_loadings(got, expected, report):
+    """Byte-equal to one whole call, or within the Path T bound (see above)."""
+
+    if _bytes_expected(report):
+        assert got.tobytes() == expected.tobytes()
+        return
+    assert report["verified_identical_to_one_call"] is False
+    scale = float(np.abs(expected).max())
+    assert float(np.abs(got - expected).max()) <= LOADING_RELATIVE_BOUND * scale
+    config = Eiger2Config()
+    quantile = config.deflation_concentration_quantile
+    cutoff = config.deflation_max_concentration
+    assert np.array_equal(
+        _concentration_from_loadings(got, quantile) <= cutoff,
+        _concentration_from_loadings(expected, quantile) <= cutoff)
 
 
 @pytest.mark.parametrize("n_rows,block_rows,method", [
@@ -120,10 +158,15 @@ def test_loadings_equal_one_call_on_the_whole_matrix(n_rows, block_rows, method,
     directions = _directions(13, k)
     rows = CentredRows(matrix, block_rows=block_rows)
     got = rows.loadings(directions)
-    assert got.tobytes() == (_v220_filled(matrix) @ directions.T).tobytes()
+    _assert_one_call_loadings(got, _v220_filled(matrix) @ directions.T,
+                              rows.report)
     assert rows.report["method"] in method
+    assert rows.report["verified_identical_to_one_call"] is (
+        rows.report["method"] != "blocked")
     if rows.report["method"] == "blocked":
-        assert rows.report["self_test"] == "passed"
+        assert rows.report["self_test"] in ("passed", "failed", "inconclusive")
+        assert rows.report["blocked_relative_bound"] == LOADING_RELATIVE_BOUND
+        assert "not verified" in rows.report["note"]
         assert rows.report["n_blocks"] == -(-n_rows // block_rows)
 
 
@@ -160,7 +203,8 @@ def test_blocks_are_never_small():
 def test_self_test_sees_a_kernel_switch_below_the_whole_call():
     """Blocks below a BLAS size threshold are caught when the window is above it.
 
-    Simulated: products of fewer than 1,000 rows carry other last bits.
+    Simulated: products of fewer than 1,000 rows carry other last bits. Under
+    Path T (P1 M6 fix) the failure is recorded and the blocks are kept.
     """
 
     class Switching(CentredRows):
@@ -172,11 +216,17 @@ def test_self_test_sees_a_kernel_switch_below_the_whole_call():
     directions = _directions(13, 1)
     rows = Switching(matrix, block_rows=300)        # window 1,200 rows: above
     got = rows.loadings(directions)
-    assert rows.report["method"] == "whole_after_self_test"
-    assert got.tobytes() == (_v220_filled(matrix) @ directions.T).tobytes()
+    assert rows.report["method"] == "blocked"
+    assert rows.report["self_test"] == "failed"
+    assert rows.report["verified_identical_to_one_call"] is False
+    expected = _v220_filled(matrix) @ directions.T
+    assert got.tobytes() != expected.tobytes()
+    _assert_one_call_loadings(got, expected, rows.report)
 
 
-def test_a_failed_self_test_falls_back_to_one_call():
+def test_a_failed_self_test_is_recorded_and_keeps_the_blocks():
+    """Path T (P1 M6 fix): no fall-back to the whole filled matrix."""
+
     class Unreliable(CentredRows):
         """Pretends the BLAS gives fresh M-row arrays other bits."""
 
@@ -186,14 +236,80 @@ def test_a_failed_self_test_falls_back_to_one_call():
                 out = out + 1e-15
             return out
 
+        def _filled_whole(self):
+            raise AssertionError("the whole filled matrix must not be built")
+
     matrix = _matrix(2_000, 13)
     directions = _directions(13, 2)
     rows = Unreliable(matrix, block_rows=100)
     got = rows.loadings(directions)
-    assert got.tobytes() == (_v220_filled(matrix) @ directions.T).tobytes()
-    assert rows.report["method"] == "whole_after_self_test"
+    assert rows.report["method"] == "blocked"
     assert rows.report["self_test"] == "failed"
+    assert rows.report["verified_identical_to_one_call"] is False
     assert "offsets [0, 100, 200, 300]" in rows.report["reason"]
+    _assert_one_call_loadings(got, _v220_filled(matrix) @ directions.T,
+                              rows.report)
+
+
+class _OrderChanging(CentredRows):
+    """A BLAS whose M-row calls sum over samples in another order (P1 M6 fix
+    review repro): zero rows come out the same, informative rows do not."""
+
+    def _product(self, filled, directions):
+        if filled.shape[0] != self.block_rows:
+            return filled @ directions.T
+        out = np.zeros((filled.shape[0], directions.shape[0]))
+        for j in reversed(range(filled.shape[1])):
+            out += filled[:, j:j + 1] * directions[:, j][None, :]
+        return out
+
+    def _filled_whole(self):
+        raise AssertionError("the whole filled matrix must not be built")
+
+
+def _degenerate_head(kind, n_rows, head, n_samples=30, seed=1):
+    rng = np.random.default_rng(seed)
+    matrix = rng.uniform(0, 1, (n_rows, n_samples))
+    if kind == "all_missing":
+        matrix[:head] = np.nan
+    elif kind == "constant":
+        matrix[:head] = 0.5
+    else:                                   # one observed sample per row
+        matrix[:head] = np.nan
+        matrix[:head, 0] = 0.3
+    return matrix
+
+
+@pytest.mark.parametrize("kind", ["all_missing", "constant", "one_sample"])
+def test_self_test_window_skips_uninformative_rows(kind):
+    """A leading window of zero rows must not make the self-test pass."""
+
+    m = 64
+    matrix = _degenerate_head(kind, 10 * m, 4 * m)
+    directions = _directions(30, 2)
+    rows = _OrderChanging(matrix, block_rows=m)
+    got = rows.loadings(directions)
+    expected = _v220_filled(matrix) @ directions.T
+    assert got.tobytes() != expected.tobytes()      # the fake BLAS differs
+    assert rows.report["method"] == "blocked"
+    assert rows.report["self_test"] == "failed"
+    assert rows.report["verified_identical_to_one_call"] is False
+    _assert_one_call_loadings(got, expected, rows.report)
+
+
+@pytest.mark.parametrize("kind", ["all_missing", "constant", "one_sample"])
+def test_self_test_is_inconclusive_without_enough_informative_rows(kind):
+    m = 64
+    matrix = _degenerate_head(kind, 10 * m, 7 * m)  # 3 * m informative rows
+    directions = _directions(30, 2)
+    rows = _OrderChanging(matrix, block_rows=m)
+    got = rows.loadings(directions)
+    assert rows.report["method"] == "blocked"
+    assert rows.report["self_test"] == "inconclusive"
+    assert rows.report["verified_identical_to_one_call"] is False
+    assert "informative rows" in rows.report["reason"]
+    _assert_one_call_loadings(got, _v220_filled(matrix) @ directions.T,
+                              rows.report)
 
 
 def test_loading_concentration_is_unchanged():
@@ -218,6 +334,28 @@ def _axis_data(seed=5, n_samples=40):
     return betas, locations
 
 
+def _bytes_expected(report):
+    """One call, or blocks with a ``passed`` verdict where blocks are exact."""
+
+    return report["method"] != "blocked" or (BLOCKS_EXACT_HERE
+                                             and report["self_test"] == "passed")
+
+
+def _record_loading_reports(monkeypatch):
+    """Every ``CentredRows.loadings`` report of the test, in call order."""
+
+    reports: list[dict] = []
+    original = CentredRows.loadings
+
+    def recording(self, directions):
+        out = original(self, directions)
+        reports.append(dict(self.report))
+        return out
+
+    monkeypatch.setattr(CentredRows, "loadings", recording)
+    return reports
+
+
 def _small_loading_blocks(monkeypatch, rows):
     monkeypatch.setattr(core, "LOADING_BLOCK_ROWS", rows)
     monkeypatch.setattr(core, "LOADING_MIN_BLOCK_BYTES", 0)
@@ -238,16 +376,34 @@ def test_latent_axes_from_centred_rows(monkeypatch, rule, masked, block_rows):
     residuals[:] = centre_cpgs(betas)
     whole = latent_axes(residuals, config, row_mask=mask, allow_relaxation=False,
                         overwrite_residuals=True)
+    reports = _record_loading_reports(monkeypatch)
     rows = CentredRows(betas)
     blocked = latent_axes(rows, config, row_mask=mask, allow_relaxation=False,
                           overwrite_residuals=True)
-    assert rows.report["method"] in BLOCKED
-    for field in ("candidates", "singular", "concentration", "deflation_mask",
-                  "basis"):
+    assert rows.report["method"] in BLOCKED and reports
+    assert whole.candidates.shape[0] >= 1
+    # Independent of the loadings: the thinned-row SVD.
+    for field in ("candidates", "singular"):
         assert getattr(whole, field).tobytes() == getattr(blocked, field).tobytes()
     assert whole.verdicts == blocked.verdicts
-    assert whole.diagnostics == blocked.diagnostics
-    assert whole.candidates.shape[0] >= 1
+    for field in ("deflation_mask", "basis"):           # follow the verdicts
+        assert getattr(whole, field).tobytes() == getattr(blocked, field).tobytes()
+    if all(_bytes_expected(report) for report in reports):
+        assert whole.concentration.tobytes() == blocked.concentration.tobytes()
+        assert whole.diagnostics == blocked.diagnostics
+        return
+    # Path T: concentration within the loading bound; the diagnostics that
+    # print it (rounded to 4 places) or derive from it within rounding.
+    scale = float(np.abs(whole.concentration).max())
+    assert float(np.abs(whole.concentration - blocked.concentration).max()) <= (
+        LOADING_RELATIVE_BOUND * scale)
+    derived = ("loading_concentration", "near_cutoff_components",
+               "deflation_boundary", "deflation_null_concentration")
+    assert {k: v for k, v in whole.diagnostics.items() if k not in derived} == {
+        k: v for k, v in blocked.diagnostics.items() if k not in derived}
+    assert np.allclose(whole.diagnostics["loading_concentration"],
+                       blocked.diagnostics["loading_concentration"],
+                       rtol=0, atol=1e-4)
 
 
 @pytest.mark.parametrize("mode", ["descriptive", "experimental_inference"])
@@ -346,6 +502,9 @@ def test_low_memory_runs_equal_v220_memory_runs(monkeypatch, small_blocks, optio
     assert paths["permutation"] == ("genome_buffer" if whole
                                     else "lazy_per_chromosome")
     assert paths["axis_loadings"]["method"] in (*BLOCKED, "not_computed")
+    if paths["axis_loadings"]["method"] in BLOCKED:
+        assert paths["axis_loadings"]["verified_identical_to_one_call"] is (
+            paths["axis_loadings"]["method"] != "blocked")
     assert high.manifest["memory"]["paths"] == {
         "low_memory": False, "permutation": "genome_buffer", "scan": "v2.2.0",
         "axis_loadings": {"method": "whole_copy"}}

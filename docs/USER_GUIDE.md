@@ -34,7 +34,40 @@ floating-point sum is split between them). The guarantee is per platform.
 Two platforms (for example macOS arm64 with Accelerate and Linux x86-64 with
 OpenBLAS) can differ in the last bits of BLAS results; in the CPGEA genome
 this changed only the descriptive `axis_effect` columns, by at most
-3.1e-14, and no region, score, q-value or permutation row. The primary outputs are
+3.1e-14, and no region, score, q-value or permutation row.
+
+*One exception within a platform: the axis annotations.* Since 2.3.0 the
+axis step computes its genomic loadings in row blocks rather than holding a
+second, filled copy of the matrix (about 21 GB at genome scale). A
+self-test compares the blocks with one call on the first rows; it cannot
+compare them with one call on the whole matrix without that copy. Its
+window is built from informative rows (at least half the samples nonzero
+after centring), since all-missing, constant and one-sample rows give the same
+bits in any order; its verdict is `passed`, `failed` or `inconclusive` (too
+few informative rows). Whatever the verdict, a matrix of more than four blocks
+is computed in blocks: the run never falls back to the whole filled matrix.
+- On macOS arm64 (Accelerate) blocks that pass the self-test have matched
+  one whole call in every tested case: the guarantee above holds in full for
+  those runs (all tested cohort runs, including the CPGEA genome). With a
+  single candidate axis the self-test fails there too and the `axis_*`
+  columns may differ in the last bits, as below.
+- On Linux x86-64 (OpenBLAS) some blocks pass it and still differ in the last
+  bits. The `axis_*` columns of `regions.csv` and `discoveries.csv` and the
+  manifest's `axis` block may then differ from v2.2.0 in the last bits: the
+  largest loading difference measured was 2.8e-16 of the largest loading
+  (tested bound 1e-12), and no kept/deflated axis verdict changed in any
+  measured case. A candidate axis whose `loading_concentration` lies within
+  rounding of the cutoff could in principle change verdict, which changes
+  that run's axis columns more than in the last bits.
+- Everything else (regions, scores, q-values, selections, every non-axis
+  column and `permutations.csv`) does not depend on the axis step and is
+  byte-identical on every platform.
+- How to read a run: `memory.paths.axis_loadings` in `run_manifest.json`.
+  `verified_identical_to_one_call: true` means the loadings came from one
+  call, as in v2.2.0 (`method` `whole`); `false` means blocked loadings,
+  whose identity to v2.2.0 is not verified on that machine (a `note` says
+  so; `self_test` gives the verdict, and `reason` explains a `failed` or
+  `inconclusive` one). `--axis-annotations off` skips the step. The primary outputs are
 `regions.csv`, `discoveries.csv`, `permutations.csv`,
 `null_region_scores.npz` and the manifest's result blocks; the exact rule is
 `tools/compare_runs.py`, which ignores only run metadata (times, paths,
@@ -259,9 +292,10 @@ One row per candidate region, in genomic order. `NA` marks a missing value.
     largest child process (`children_max_rss_mb`). `paths` says how the run
     saved memory: `permutation` (`lazy_per_chromosome`, or `genome_buffer`
     for `--scan-mode whole`), `scan` (`win_centred_in_place` or
-    `adj_streamed`) and `axis_loadings` (`blocked` after a passed self-test,
-    `whole` for a matrix small enough for one call, `whole_after_self_test`
-    when the self-test found the BLAS unsuitable);
+    `adj_streamed`) and `axis_loadings` (`blocked`, with the self-test
+    verdict, or `whole` for a matrix small enough for one call; with
+    `verified_identical_to_one_call`, see "Reproducibility guarantee".
+    2.3.0 also wrote `whole_after_self_test`; 2.3.1 no longer falls back);
   * `reproducibility`: `rng_stream_matches_reference` is `true` when this
     numpy reproduces frozen digests of every random stream EIGER draws, as
     numpy 2.4.6 does (`constraints/benchmark-2026.txt`). `false` means results

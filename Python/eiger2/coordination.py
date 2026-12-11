@@ -1806,7 +1806,7 @@ def _call_coordinated_regions(
             low_memory=low_memory, report=axis_report,
         )
         paths["axis_loadings"] = axis_report
-        if axis_report.get("self_test") == "failed":
+        if axis_report.get("self_test") in ("failed", "inconclusive"):
             say(f"axis loadings: {axis_report['reason']}")
         t_axis = time.perf_counter() - t1
     else:

@@ -125,7 +125,8 @@ takes about 5 seconds. For scale, 400,000 CpGs × 100 samples took about
 (float64, chromosome mode). A whole-genome cohort of several million CpGs and
 hundreds of samples takes hours. Since 2.3.0 a run no longer holds a second
 copy of the matrix: permutations are made one chromosome at a time and the
-axis annotations work in row blocks, with results identical to v2.2.0. On a
+axis annotations work in row blocks (results identical to v2.2.0; on Linux the
+descriptive axis columns can differ in the last bits, see Reproducibility). On a
 synthetic chr1-sized input (2.3 million CpGs × 100 samples, `.npy`), peak
 physical memory fell from 7.2 to 2.1 GB (mode adj) and from 5.4 to 2.2 GB
 (mode win). `--storage-dtype float32` halves the analysed matrix. Progress, with an estimated time remaining, is printed to
@@ -145,7 +146,14 @@ EIGER 2.3.1 gives the same results as 2.2.0 and 2.3.0: its primary outputs
 are byte-identical to v2.2.0 run in the same environment (numpy feature
 release, numba, pandas, BLAS library and BLAS thread setting) on the same
 platform, as `tools/compare_runs.py` defines identity, with any
-`--fast-paths`, `--threads` and `--workers` setting. `--legacy`, the original
+`--fast-paths`, `--threads` and `--workers` setting. One exception: where the
+BLAS library is not row-block invariant (seen on Linux x86-64 with OpenBLAS,
+not on macOS arm64), the descriptive `axis_*` columns and the manifest's axis
+block can differ from v2.2.0 in the last bits (measured at most 2.8e-16 of
+the largest loading, no axis verdict changed); regions, q-values and
+`permutations.csv` are unaffected, and the manifest's
+`memory.paths.axis_loadings` says whether a run's loadings are verified
+identical. `--legacy`, the original
 EIGER caller, is supported permanently and locked to v2.2.0's output (see
 the user guide). numpy does not guarantee its random
 streams across feature releases, so every run records
