@@ -7,17 +7,25 @@
 # Nothing in this file downloads data, touches a cohort, or removes a file it
 # did not itself create.  `make` on its own only prints help.
 #
-# Requires GNU make and a POSIX shell; tested with the stock macOS make 3.81
-# and GNU make on Linux.  Use a Python that the package supports (3.11-3.12):
+# Requires GNU make and bash (/bin/bash, for `set -o pipefail`); tested with
+# the stock macOS make 3.81 and bash 3.2, and GNU make on Linux.  Use a Python
+# that the package supports (3.11-3.12):
 #
 #     make check PYTHON=python3.12
+#
+# Every path a recipe expands is quoted, so a checkout, PYTHON or TMPDIR whose
+# path contains a space works.  A recipe whose pipe feeds a later step sets
+# `pipefail`, so a failure on the left of the pipe is not hidden (P1 M7c F3).
+
+SHELL := /bin/bash
 
 PYTHON ?= python3
-PIP    := $(PYTHON) -m pip
+PIP    := "$(PYTHON)" -m pip
 # Invoked through the selected interpreter so every target uses the same
 # environment; `wheel-check` and `wheel-gate` instead use the `eiger2` console
 # script of the temporary environment they install the built wheel into.
-EIGER2 ?= $(PYTHON) -m eiger2.cli
+# A command line, not a path: it is expanded unquoted on purpose.
+EIGER2 ?= "$(PYTHON)" -m eiger2.cli
 
 # The software scope already validated in CI.
 LINT_PATHS := Python/eiger2 tests tools examples
@@ -25,7 +33,7 @@ TEST_PATHS := tests
 
 DIST_DIR ?= dist
 # One source of the version: Python/eiger2/__init__.py.
-VERSION  := $(shell sed -n 's/^__version__ = "\(.*\)"$$/\1/p' $(CURDIR)/Python/eiger2/__init__.py)
+VERSION  := $(shell sed -n 's/^__version__ = "\(.*\)"$$/\1/p' "$(CURDIR)/Python/eiger2/__init__.py")
 
 # Helper scripts.  Both are ordinary Python scripts with their own tests in
 # `tests/`, so a target's verdict is tested logic rather than shell.
@@ -64,15 +72,15 @@ install-dev: ## Install the package editably with the legacy and dev extras
 	$(PIP) install -e ".[legacy,dev]"
 
 lint: ## Ruff over the package, tests, tools and example
-	$(PYTHON) -m ruff check $(LINT_PATHS)
+	"$(PYTHON)" -m ruff check $(LINT_PATHS)
 
 test: ## Run the software test suite
-	$(PYTHON) -m pytest $(TEST_PATHS) -q
+	"$(PYTHON)" -m pytest $(TEST_PATHS) -q
 
 build: ## Build the sdist and wheel into dist/ (dist/ is never cleaned)
 	@echo "[build] writing to $(DIST_DIR)/ -- the directory is never cleaned;"
 	@echo "[build] an artefact of the same name is replaced by the new build"
-	$(PYTHON) -m build --outdir $(DIST_DIR) .
+	"$(PYTHON)" -m build --outdir "$(DIST_DIR)" .
 
 # ---------------------------------------------------------------------------
 # Shared building blocks
@@ -108,8 +116,8 @@ FORBID := --forbid "$(CURDIR)" $${GITHUB_WORKSPACE:+--forbid "$$GITHUB_WORKSPACE
 # merely shadow an import, it makes pip read the editable install's
 # `eiger.egg-info` and skip installing the wheel at all.
 define wheel_build
-$(PYTHON) "$(WHEEL_CHECKER)" --version $(VERSION) environment $(FORBID) && \
-{ $(PYTHON) -m build --outdir "$$TMP/dist" "$(CURDIR)" > "$$TMP/build.log" 2>&1 \
+"$(PYTHON)" "$(WHEEL_CHECKER)" --version $(VERSION) environment $(FORBID) && \
+{ "$(PYTHON)" -m build --outdir "$$TMP/dist" "$(CURDIR)" > "$$TMP/build.log" 2>&1 \
   || { cat "$$TMP/build.log" >&2; exit 1; } ; } && \
 echo "[$(1)] isolated sdist and wheel built (wheel built from the sdist)" && \
 set -- "$$TMP"/dist/*.whl && \
@@ -124,8 +132,8 @@ if [ "$$#" -ne 1 ]; then \
 fi && \
 SDIST="$$1" && \
 echo "[$(1)] candidate wheel: $$(basename "$$WHEEL"); sdist: $$(basename "$$SDIST")" && \
-$(PYTHON) "$(WHEEL_CHECKER)" --version $(VERSION) contents "$$WHEEL" && \
-$(PYTHON) "$(WHEEL_CHECKER)" --version $(VERSION) sdist "$$SDIST"
+"$(PYTHON)" "$(WHEEL_CHECKER)" --version $(VERSION) contents "$$WHEEL" && \
+"$(PYTHON)" "$(WHEEL_CHECKER)" --version $(VERSION) sdist "$$SDIST"
 endef
 
 # A fresh virtual environment outside the repository, installed from the built
@@ -133,7 +141,7 @@ endef
 # editable checkout.  pip's own output names the wheel it processed, and
 # check_wheel.py later confirms the same provenance from installed metadata.
 define wheel_venv
-$(PYTHON) -m venv "$$TMP/venv" && \
+"$(PYTHON)" -m venv "$$TMP/venv" && \
 "$$TMP/venv/bin/python" -m pip install --disable-pip-version-check "$$WHEEL" && \
 "$$TMP/venv/bin/python" -m pip check && \
 echo "[$(1)] default install (no extras): pip check ok"
@@ -162,6 +170,16 @@ define wheel_legacy_extra
 echo "[$(1)] legacy extra installed: pip check ok"
 endef
 
+# The fast extra (numba only: the compiled kernels) added to the same
+# environment from the same wheel, before the legacy extra, so the kernels are
+# checked in the install `pip install "eiger[fast]"` gives.
+define wheel_fast_extra
+"$$TMP/venv/bin/python" -m pip install --disable-pip-version-check "$$WHEEL[fast]" && \
+"$$TMP/venv/bin/python" -m pip check && \
+echo "[$(1)] fast extra installed: pip check ok"
+endef
+FAST_ONLY := --fast --require-absent sklearn --require-absent diptest
+
 # ---------------------------------------------------------------------------
 # Installed-wheel checks
 # ---------------------------------------------------------------------------
@@ -175,7 +193,9 @@ wheel-check: ## Build sdist and wheel in isolation; audit both; check a default 
 # The complete installed-wheel gate CI runs: one build, one temporary
 # environment, every documented command driven through the wheel's own console
 # script -- first as a default install (the legacy option must then fail with
-# the install hint), then with the legacy extra added.
+# the install hint), then with the fast extra (the compiled kernels), then
+# with the legacy extra added; the parallel smoke run comes last, when every
+# kernel's self-test can run.
 wheel-gate: ## The full installed-wheel gate: build, audit, default and legacy installs, smoke runs
 	@$(call tmp_setup,wheel-gate) && \
 	$(call wheel_build,wheel-gate) && \
@@ -183,6 +203,7 @@ wheel-gate: ## The full installed-wheel gate: build, audit, default and legacy i
 	$(call wheel_imports,wheel-gate,$(DEFAULT_ABSENT)) && \
 	SMOKE_PY="$$TMP/venv/bin/python" && \
 	SMOKE_EIGER2="$$TMP/venv/bin/eiger2" && \
+	smoke_eiger2() { "$$SMOKE_EIGER2" "$$@"; } && \
 	echo "[wheel-gate] smoke runs use the installed wheel: $$SMOKE_EIGER2" && \
 	cd "$$TMP/run" && \
 	$(smoke_inputs) && \
@@ -191,37 +212,41 @@ wheel-gate: ## The full installed-wheel gate: build, audit, default and legacy i
 	$(smoke_convert) && \
 	$(smoke_annotate) && \
 	$(smoke_legacy_needs_extra) && \
+	$(call wheel_fast_extra,wheel-gate) && \
+	$(call wheel_imports,wheel-gate,$(FAST_ONLY)) && \
+	$(smoke_fast_only) && \
 	$(call wheel_legacy_extra,wheel-gate) && \
 	$(call wheel_imports,wheel-gate,--legacy) && \
 	$(smoke_legacy) && \
 	$(smoke_compare) && \
+	$(smoke_fast) && \
 	echo "[wheel-gate] installed wheel audited; every documented command passed"
 
 # ---------------------------------------------------------------------------
 # Smoke runs
 #
 # The example generator is copied into a private temporary directory and
-# writes there, so the checkout is never touched.  `SMOKE_PY` and
-# `SMOKE_EIGER2` are the interpreter and command under test: the selected
-# interpreter for `make smoke`, the temporary wheel environment's own
+# writes there, so the checkout is never touched.  `SMOKE_PY` and the shell
+# function `smoke_eiger2` are the interpreter and command under test: the
+# selected interpreter for `make smoke`, the temporary wheel environment's own
 # executables for `make wheel-gate`.  Every run's outputs are judged by
 # tools/check_smoke_manifest.py from the manifest and the tables it describes.
 # ---------------------------------------------------------------------------
 define smoke_inputs
 cp "$(EXAMPLE_SCRIPT)" "$$TMP/make_example_data.py" && \
-( cd "$$TMP" && $$SMOKE_PY make_example_data.py --out "$$TMP/data" > "$$TMP/generate.log" ) && \
+( cd "$$TMP" && "$$SMOKE_PY" make_example_data.py --out "$$TMP/data" > "$$TMP/generate.log" ) && \
 echo "[smoke] synthetic example generated" && \
 DATA="$$TMP/data"
 endef
 
 define smoke_check
-$$SMOKE_PY "$(MANIFEST_CHECKER)" "$$OUT" --exit-code "$$rc" --version $(VERSION)
+"$$SMOKE_PY" "$(MANIFEST_CHECKER)" "$$OUT" --exit-code "$$rc" --version $(VERSION)
 endef
 
 define smoke_newer
 OUT="$$TMP/out_newer" && \
 echo "[smoke] eiger2 call (default: mode win)" && \
-{ $$SMOKE_EIGER2 call --betas "$$DATA/betas.tsv" --locations "$$DATA/cpgs.tsv" \
+{ smoke_eiger2 call --betas "$$DATA/betas.tsv" --locations "$$DATA/cpgs.tsv" \
       --out "$$OUT" --quiet; rc=$$?; } && \
 $(smoke_check) --profile newer --mode win --axis-mode descriptive
 endef
@@ -229,7 +254,7 @@ endef
 define smoke_matrix
 OUT="$$TMP/out_matrix" && \
 echo "[smoke] eiger2 call --matrix (single-table input)" && \
-{ $$SMOKE_EIGER2 call --matrix "$$DATA/matrix.tsv" --out "$$OUT" --quiet; rc=$$?; } && \
+{ smoke_eiger2 call --matrix "$$DATA/matrix.tsv" --out "$$OUT" --quiet; rc=$$?; } && \
 $(smoke_check) --profile newer && \
 cmp -s "$$OUT/regions.csv" "$$TMP/out_newer/regions.csv" && \
 echo "[smoke] --matrix regions.csv identical to --betas/--locations"
@@ -240,12 +265,12 @@ endef
 define smoke_annotate
 OUT="$$TMP/out_annotate" && \
 echo "[smoke] eiger2 annotate" && \
-$$SMOKE_EIGER2 annotate --regions "$$TMP/out_newer/regions.csv" \
+smoke_eiger2 annotate --regions "$$TMP/out_newer/regions.csv" \
     --betas "$$DATA/betas.tsv" --locations "$$DATA/cpgs.tsv" \
     --labels "$$DATA/labels.tsv" --contrast high,low --n-permutations 999 \
     --out "$$OUT" --quiet > /dev/null && \
 test -s "$$OUT/annotations.csv" && test -s "$$OUT/annotated_regions.bed" && \
-$$SMOKE_PY -c "import json, sys; m = json.load(open(sys.argv[1])); \
+"$$SMOKE_PY" -c "import json, sys; m = json.load(open(sys.argv[1])); \
 assert m['inference'] == 'selective (calling samples)', m['inference']; \
 assert m['test'] == 'permutation' and m['same_matrix_as_call'] is True" \
     "$$OUT/annotate_manifest.json" && \
@@ -257,20 +282,82 @@ endef
 # .npy was converted from the same text files).
 define smoke_convert
 echo "[smoke] eiger2 convert, then eiger2 call --betas X.npy" && \
-$$SMOKE_EIGER2 convert --betas "$$DATA/betas.tsv" --locations "$$DATA/cpgs.tsv" \
+smoke_eiger2 convert --betas "$$DATA/betas.tsv" --locations "$$DATA/cpgs.tsv" \
     --out "$$TMP/converted/betas.npy" > /dev/null && \
 OUT="$$TMP/out_npy" && \
-{ $$SMOKE_EIGER2 call --betas "$$TMP/converted/betas.npy" \
+{ smoke_eiger2 call --betas "$$TMP/converted/betas.npy" \
       --samples "$$TMP/converted/betas.samples.tsv" \
       --locations "$$TMP/converted/betas.locations.tsv" --out "$$OUT" --quiet; \
   rc=$$?; } && \
 $(smoke_check) --profile newer --mode win && \
-$$SMOKE_PY "$(RUN_COMPARER)" --converted-inputs "$$TMP/out_newer" "$$OUT"
+"$$SMOKE_PY" "$(RUN_COMPARER)" --converted-inputs "$$TMP/out_newer" "$$OUT"
+endef
+
+# A fast-only install (numba, no scikit-learn): the kernels `call` uses by
+# default (mode win) must pass their self-test. `legacy_covariance` cannot be
+# tested without the legacy extra (its reference is functions/processing), so
+# `selftest --require` exits 1 here by design; the report must say why.
+# Fresh caches in $$TMP, exported for the rest of the gate, so no verdict from
+# outside this run is reused.
+define smoke_fast_only
+export EIGER_CACHE_DIR="$$TMP/eiger_cache" NUMBA_CACHE_DIR="$$TMP/numba_cache" && \
+echo "[smoke] eiger2 selftest, fast extra only" && \
+smoke_eiger2 selftest > "$$TMP/selftest_fast_only.json" && \
+"$$SMOKE_PY" -c "import json, sys; r = json.load(open(sys.argv[1])); \
+k = r['fast_paths']['kernels']; \
+assert r['random_streams']['rng_stream_matches_reference'], r['random_streams']; \
+assert k['centre']['status'] == 'passed' and k['pair_statistic']['status'] == 'passed', k; \
+assert 'not importable' in k['legacy_covariance']['reason'], k['legacy_covariance']" \
+    "$$TMP/selftest_fast_only.json" && \
+echo "[smoke] fast extra only: centre and pair_statistic passed; legacy_covariance needs [legacy]"
+endef
+
+# The installed-wheel parallel run (P1 M7c F1), last in the gate, when the
+# fast and legacy extras are both installed: the kernel self-test must pass
+# (`selftest --require`, every kernel), `convert --codes` must write exact uint8
+# codes (the example rounded to 2 decimals: at most 101 distinct values), and
+# `call` on those codes with --workers 2 --threads 2 --fast-paths require must
+# have run on 2 workers and the compiled kernels on 2 threads, and give the
+# same results as the same command with --workers 1 --fast-paths off, as
+# tools/compare_runs.py defines them (the three CSVs byte for byte, and the
+# manifest).  SMOKE_FAST_ARGS is appended to the parallel run only; it is
+# empty in the gate.  A value that changes results (`--permutation-seed 2`)
+# must make the gate fail, which is how the comparison itself is tested.
+SMOKE_FAST_ARGS ?=
+define smoke_fast_call
+smoke_eiger2 call --betas "$$TMP/codes/betas.codes.npy" --lut "$$TMP/codes/betas.lut.npy" \
+    --samples "$$TMP/codes/betas.samples.tsv" --locations "$$TMP/codes/betas.locations.tsv" \
+    --out "$$OUT" --quiet
+endef
+define smoke_fast
+echo "[smoke] eiger2 selftest --require" && \
+smoke_eiger2 selftest --require > "$$TMP/selftest.json" && \
+echo "[smoke] kernel self-test and random streams passed" && \
+"$$SMOKE_PY" -c "import sys; src = open(sys.argv[1]); dst = open(sys.argv[2], 'w'); \
+dst.write(src.readline()); \
+dst.writelines('\t'.join(v if v in ('', 'NA') else '%.2f' % float(v) \
+    for v in line.rstrip('\n').split('\t')) + '\n' for line in src); dst.close()" \
+    "$$DATA/betas.tsv" "$$TMP/betas_2dp.tsv" && \
+smoke_eiger2 convert --betas "$$TMP/betas_2dp.tsv" --locations "$$DATA/cpgs.tsv" \
+    --out "$$TMP/codes/betas.npy" --codes > /dev/null && \
+test -s "$$TMP/codes/betas.codes.npy" && test -s "$$TMP/codes/betas.lut.npy" && \
+echo "[smoke] eiger2 convert --codes: uint8 codes and lookup table written" && \
+OUT="$$TMP/out_fast_w2t2" && \
+echo "[smoke] eiger2 call on the codes: --workers 2 --threads 2 --fast-paths require" && \
+{ $(smoke_fast_call) --workers 2 --threads 2 --fast-paths require $(SMOKE_FAST_ARGS); \
+  rc=$$?; } && \
+$(smoke_check) --profile newer --mode win --workers 2 --fast-threads 2 && \
+OUT="$$TMP/out_fast_w1_off" && \
+echo "[smoke] eiger2 call on the codes: --workers 1 --fast-paths off" && \
+{ $(smoke_fast_call) --workers 1 --fast-paths off; rc=$$?; } && \
+$(smoke_check) --profile newer --mode win --workers 1 && \
+"$$SMOKE_PY" "$(RUN_COMPARER)" "$$TMP/out_fast_w1_off" "$$TMP/out_fast_w2t2" && \
+echo "[smoke] --workers 2 --threads 2 identical to --workers 1 --fast-paths off"
 endef
 
 define smoke_legacy_needs_extra
 echo "[smoke] eiger2 call --mode adj without the legacy extra must refuse" && \
-{ $$SMOKE_EIGER2 call --betas "$$DATA/betas.tsv" --locations "$$DATA/cpgs.tsv" \
+{ smoke_eiger2 call --betas "$$DATA/betas.tsv" --locations "$$DATA/cpgs.tsv" \
       --out "$$TMP/out_legacy_no_extra" --mode adj --quiet 2> "$$TMP/no_extra.err"; \
   rc=$$?; } && \
 if [ "$$rc" -ne 1 ] || ! grep -q "pip install numba scikit-learn" "$$TMP/no_extra.err"; then \
@@ -285,27 +372,27 @@ endef
 define smoke_legacy
 OUT="$$TMP/out_legacy" && \
 echo "[smoke] eiger2 call --mode adj" && \
-{ $$SMOKE_EIGER2 call --betas "$$DATA/betas.tsv" --locations "$$DATA/cpgs.tsv" \
+{ smoke_eiger2 call --betas "$$DATA/betas.tsv" --locations "$$DATA/cpgs.tsv" \
       --out "$$OUT" --mode adj --quiet; rc=$$?; } && \
 $(smoke_check) --profile legacy --mode adj && \
 OUT="$$TMP/out_legacy_alias" && \
 echo "[smoke] eiger2 call --legacy (alias of --mode adj)" && \
-{ $$SMOKE_EIGER2 call --betas "$$DATA/betas.tsv" --locations "$$DATA/cpgs.tsv" \
+{ smoke_eiger2 call --betas "$$DATA/betas.tsv" --locations "$$DATA/cpgs.tsv" \
       --out "$$OUT" --legacy --quiet; rc=$$?; } && \
 $(smoke_check) --profile legacy --mode adj && \
-$$SMOKE_PY "$(RUN_COMPARER)" "$$TMP/out_legacy" "$$OUT"
+"$$SMOKE_PY" "$(RUN_COMPARER)" "$$TMP/out_legacy" "$$OUT"
 endef
 
 define smoke_compare
 echo "[smoke] eiger2 compare" && \
-$$SMOKE_EIGER2 compare --regions-a "$$TMP/out_newer/regions.csv" \
+smoke_eiger2 compare --regions-a "$$TMP/out_newer/regions.csv" \
     --regions-b "$$TMP/out_legacy/regions.csv" --out "$$TMP/out_compare" > /dev/null && \
 test -s "$$TMP/out_compare/comparison_summary.csv" && \
 echo "[smoke] comparison_summary.csv written"
 endef
 
 define smoke_under_test
-SMOKE_PY="$(PYTHON)" && SMOKE_EIGER2="$(EIGER2)"
+SMOKE_PY="$(PYTHON)" && smoke_eiger2() { $(EIGER2) "$$@"; }
 endef
 
 smoke-newer: ## Default caller over a temporary copy of the synthetic example
@@ -363,15 +450,16 @@ reference-env: ## Install REFERENCE_TAG (default v2.2.0) from its tag into REFER
 	    exit 1;; esac && \
 	SRC="$$(mktemp -d "$${TMPDIR:-/tmp}/eiger-reference-src.XXXXXX")" && \
 	trap 'test -n "$$SRC" && rm -rf "$$SRC"' EXIT HUP INT TERM && \
+	set -o pipefail && \
 	git -C "$(CURDIR)" archive "$(REFERENCE_TAG)" | tar -x -C "$$SRC" && \
 	echo "[reference-env] $(REFERENCE_TAG) = $$(git -C "$(CURDIR)" rev-parse "$(REFERENCE_TAG)^{commit}")" && \
-	$(PYTHON) -m venv "$$ENV" && \
+	"$(PYTHON)" -m venv "$$ENV" && \
 	"$$ENV/bin/python" -m pip install --disable-pip-version-check -q \
 	    -c "$(CONSTRAINTS)" "$$SRC[legacy]" && \
 	"$$ENV/bin/python" -m pip check && \
 	echo "[reference-env] $(REFERENCE_TAG) installed: $$ENV/bin/python"
 
 differential: ## Compare the checkout with REFERENCE_PYTHON on every differential case
-	$(PYTHON) tools/differential.py --reference-python "$(REFERENCE_PYTHON)" \
+	"$(PYTHON)" "$(CURDIR)/tools/differential.py" --reference-python "$(REFERENCE_PYTHON)" \
 	    --candidate-python "$(PYTHON)" --candidate-pythonpath "$(CURDIR)/Python" \
 	    $(DIFFERENTIAL_ARGS)

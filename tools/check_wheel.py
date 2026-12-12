@@ -5,7 +5,7 @@
     python tools/check_wheel.py --version V contents  DIST/eiger-V-py3-none-any.whl
     python tools/check_wheel.py --version V sdist     DIST/eiger-V.tar.gz
     python tools/check_wheel.py --version V installed --wheel WHEEL --forbid DIR \
-        [--legacy] [--require-absent MODULE ...]
+        [--legacy | --fast] [--require-absent MODULE ...]
 
 Used by the ``wheel-check`` and ``wheel-gate`` targets in the root ``Makefile``.
 It exists so that a green wheel target means "the artefact that a user would
@@ -27,7 +27,8 @@ a clear refusal rather than a confusing pip message.
 * every runtime module is present and no retired research module came back;
 * the metadata declares no dependency the default workflow does not import
   (``numba`` and ``scikit-learn`` only under the ``legacy`` extra, no
-  ``diptest``);
+  ``diptest``), and ``numpy`` and ``scipy`` no older than the first releases
+  with Python 3.11 wheels (``numpy>=1.23.2``, ``scipy>=1.9.2``);
 * ``LICENSE`` is present under the distribution metadata;
 * the ``eiger2`` console entry point is declared.
 
@@ -45,7 +46,12 @@ packaged file must fail here rather than being satisfied by the source tree.
 ``--forbid`` marks a directory that nothing importable may come from; pass the
 checkout and, in CI, the workspace.  ``--require-absent`` names a module that
 must not be importable at all (the optional ``legacy`` dependencies in a
-default install); ``--legacy`` additionally imports the legacy covariance code.
+default install); ``--legacy`` additionally imports the legacy covariance code
+and the compiled kernels, ``--fast`` (the ``[fast]`` extra: numba only) the
+compiled kernels.  In every mode the top-level ``functions`` package must
+resolve to this wheel's own copy: ``--legacy`` imports it by that generic
+name, so another ``functions`` package or module on ``sys.path`` would shadow
+it (P1 M7 decision D-M7-5).
 It then runs one small permutation-FDR call through the installed package, so
 the artefact a user installs is exercised, not only opened.
 """
@@ -75,6 +81,7 @@ FORBIDDEN_COMPONENTS = (
 REQUIRED_MODULES = (
     "eiger2/__init__.py", "eiger2/axis.py", "eiger2/cli.py",
     "eiger2/coordination.py", "eiger2/core.py", "eiger2/io.py",
+    "eiger2/parallel.py", "eiger2/fastpath.py", "eiger2/_kernels.py",
     "functions/processing.py",
 )
 
@@ -94,6 +101,9 @@ LEGACY_REQUIREMENTS = ("numba", "scikit-learn")
 # Optional extras other than ``legacy`` that may declare one of the legacy
 # requirements: ``fast`` (the compiled kernels of 2.3.1) needs numba only.
 OTHER_EXTRAS = {"numba": ("fast",)}
+# Lowest versions the default dependencies may declare: the first releases
+# with wheels for Python 3.11, the oldest Python this release supports.
+DEPENDENCY_FLOORS = {"numpy": (1, 23, 2), "scipy": (1, 9, 2)}
 
 # Build inputs the sdist must carry to rebuild the wheel on its own, and the
 # documents the README links to.
@@ -189,7 +199,9 @@ def check_contents(args: argparse.Namespace) -> int:
     print(f"[wheel] runtime modules present: {len(REQUIRED_MODULES)}; "
           "no retired module")
     print("[wheel] requirements: no diptest; numba and scikit-learn only "
-          "under the legacy extra (numba also under fast)")
+          "under the legacy extra (numba also under fast); floors "
+          + ", ".join(f"{n}>={'.'.join(map(str, v))}"
+                      for n, v in DEPENDENCY_FLOORS.items()))
     print(f"[wheel] licence: {license_names[0]}")
     print("[wheel] entry point: eiger2 = eiger2.cli:main")
     return 0
@@ -239,7 +251,30 @@ def _requirement_problem(metadata: str) -> str | None:
     missing = [r for r in LEGACY_REQUIREMENTS if r not in legacy]
     if missing:
         return f"the legacy extra does not declare {missing}"
+    for package, floor in DEPENDENCY_FLOORS.items():
+        declared = [r for r in requirements if name(r) == package]
+        wanted = ".".join(map(str, floor))
+        if len(declared) != 1:
+            return f"expected one {package} requirement, found {declared}"
+        low = _lower_bound(declared[0])
+        if low is None or low < floor:
+            return (f"{declared[0]!r} allows a {package} older than {wanted}, "
+                    "the first release with Python 3.11 wheels")
     return None
+
+
+def _lower_bound(requirement: str) -> tuple[int, ...] | None:
+    """The version after ``>=`` in a requirement, padded to three parts."""
+
+    spec = requirement.split(";", 1)[0]
+    if ">=" not in spec:
+        return None
+    text = spec.split(">=", 1)[1].split(",", 1)[0].strip()
+    try:
+        parts = tuple(int(p) for p in text.split("."))
+    except ValueError:
+        return None
+    return parts + (0,) * (3 - len(parts))
 
 
 def check_sdist(args: argparse.Namespace) -> int:
@@ -387,10 +422,21 @@ def check_installed(args: argparse.Namespace) -> int:
             )
         print(f"[wheel] installed from {url}")
 
+    # The top-level ``functions`` package must be this wheel's own: --legacy
+    # imports it by that generic name (D-M7-5).  find_spec does not import
+    # it, so this also runs in a default install, where it cannot import.
+    problem = _functions_problem(purelib)
+    if problem:
+        return fail(problem)
+    print(f"[wheel] functions resolves to {purelib / 'functions'} (not shadowed)")
+
     # Every runtime import, from this environment only.  The legacy code
-    # imports numba and scikit-learn, so it is imported only with --legacy.
+    # imports numba and scikit-learn, so it is imported only with --legacy;
+    # the compiled kernels import numba, so only with --legacy or --fast.
     modules = ["eiger2.cli", "eiger2.coordination", "eiger2.axis",
-               "eiger2.core", "eiger2.io"]
+               "eiger2.core", "eiger2.io", "eiger2.parallel", "eiger2.fastpath"]
+    if args.legacy or args.fast:
+        modules.append("eiger2._kernels")
     if args.legacy:
         modules.append("functions.processing")
     for name in modules:
@@ -402,7 +448,7 @@ def check_installed(args: argparse.Namespace) -> int:
         if purelib not in imported.parents:
             return fail(f"{name} imported from {imported}, not from {purelib}")
     print(f"[wheel] {', '.join(modules)} import from the wheel")
-    if not args.legacy:
+    if not (args.legacy or args.fast):
         loaded = [m for m in OPTIONAL_MODULES if m in sys.modules]
         if loaded:
             return fail(f"the default import loaded optional module(s) {loaded}")
@@ -418,6 +464,33 @@ def check_installed(args: argparse.Namespace) -> int:
         print(f"[wheel] absent as required: {', '.join(args.require_absent)}")
 
     return check_run(args.version, legacy=args.legacy)
+
+
+def _functions_problem(purelib: Path) -> str | None:
+    """Why ``functions`` would not be this environment's own package, else None.
+
+    A regular package or a module named ``functions`` anywhere on ``sys.path``
+    wins over a namespace package, wherever the namespace portion sits, so
+    the check is on what the import system would load, not on path order.
+    """
+
+    import importlib.util
+
+    try:
+        spec = importlib.util.find_spec("functions")
+    except (ImportError, ValueError) as exc:
+        return f"functions cannot be resolved: {exc}"
+    if spec is None:
+        return "functions is not importable"
+    own = (purelib / "functions").resolve()
+    # A set: one directory listed twice on sys.path is not a second package.
+    locations = {Path(p).resolve() for p in (spec.submodule_search_locations or [])}
+    if spec.origin not in (None, "namespace") or locations != {own}:
+        found = (spec.origin if spec.origin not in (None, "namespace")
+                 else sorted(map(str, locations)))
+        return (f"functions resolves to {found}, not only to {own}: another "
+                "'functions' package or module shadows the one --legacy needs")
+    return None
 
 
 def check_run(version: str, *, legacy: bool = False) -> int:
@@ -506,9 +579,14 @@ def main(argv: list[str] | None = None) -> int:
         "--forbid", action="append", default=[],
         help="a directory nothing importable may come from; repeatable",
     )
-    installed.add_argument(
+    flavour = installed.add_mutually_exclusive_group()
+    flavour.add_argument(
         "--legacy", action="store_true",
         help="the legacy extra is installed: import and run the legacy code too",
+    )
+    flavour.add_argument(
+        "--fast", action="store_true",
+        help="the fast extra (numba) is installed: import the compiled kernels",
     )
     installed.add_argument(
         "--require-absent", action="append", default=[],

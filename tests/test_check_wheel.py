@@ -36,8 +36,8 @@ VERSION = re.search(
 METADATA_DIR = f"eiger-{VERSION}.dist-info"
 METADATA = (
     f"Metadata-Version: 2.4\nName: eiger\nVersion: {VERSION}\n"
-    "Requires-Dist: numpy>=1.23\nRequires-Dist: pandas>=1.5\n"
-    "Requires-Dist: scipy>=1.9\n"
+    "Requires-Dist: numpy>=1.23.2\nRequires-Dist: pandas>=1.5\n"
+    "Requires-Dist: scipy>=1.9.2\n"
     'Requires-Dist: numba>=0.57; extra == "legacy"\n'
     'Requires-Dist: scikit-learn>=1.1; extra == "legacy"\n'
     'Requires-Dist: pytest>=7.0; extra == "dev"\n'
@@ -45,6 +45,7 @@ METADATA = (
 MODULES = (
     "eiger2/__init__.py", "eiger2/axis.py", "eiger2/cli.py",
     "eiger2/coordination.py", "eiger2/core.py", "eiger2/io.py",
+    "eiger2/parallel.py", "eiger2/fastpath.py", "eiger2/_kernels.py",
     "functions/processing.py",
 )
 

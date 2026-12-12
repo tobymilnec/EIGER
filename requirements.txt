@@ -1,7 +1,7 @@
 # Runtime dependencies of eiger2 (the same as pyproject.toml).
-numpy>=1.23
+numpy>=1.23.2
 pandas>=1.5
-scipy>=1.9
+scipy>=1.9.2
 # Only for `eiger2 call --legacy` (the wheel's [legacy] extra):
 # numba>=0.57
 # scikit-learn>=1.1

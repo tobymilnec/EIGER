@@ -93,7 +93,7 @@ import sys
 import time
 from collections.abc import Iterable
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
@@ -184,6 +184,24 @@ def _source_checkout() -> Path | None:
     return None
 
 
+#: Seconds each ``git`` call of the run provenance may take (P1 M7c F4). A
+#: run from a source checkout calls ``git rev-parse``, ``git status`` and, when
+#: the tree is dirty, ``git diff``; on a huge or slow worktree (a network
+#: filesystem, many untracked files) these must not hold up or hang ``call``.
+#: On a timeout the field is recorded as unknown, as outside a checkout.
+GIT_TIMEOUT_S = 10.0
+
+
+def _git(repository: Path, *args: str, text: bool = False):
+    """``git ARGS`` in ``repository``: stdout, or an exception (also after
+    :data:`GIT_TIMEOUT_S` seconds, when git is killed)."""
+
+    return subprocess.run(
+        ["git", *args], cwd=repository, capture_output=True, text=text,
+        check=True, timeout=GIT_TIMEOUT_S,
+    ).stdout
+
+
 def _git_commit() -> str:
     """The checkout's HEAD commit, or ``"unknown"`` outside a checkout."""
 
@@ -191,11 +209,7 @@ def _git_commit() -> str:
     if repository is None:
         return "unknown"
     try:
-        return subprocess.run(
-            ["git", "rev-parse", "HEAD"],
-            cwd=repository,
-            capture_output=True, text=True, check=True,
-        ).stdout.strip()
+        return _git(repository, "rev-parse", "HEAD", text=True).strip()
     except Exception:
         return "unknown"
 
@@ -216,17 +230,12 @@ def _git_provenance() -> dict[str, str | bool | None]:
         if repository is None:
             raise LookupError("not running from an EIGER source checkout")
         commit = _git_commit()
-        status = subprocess.run(
-            ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
-            cwd=repository, capture_output=True, check=True,
-        ).stdout
+        status = _git(repository, "status", "--porcelain=v1", "-z",
+                      "--untracked-files=all")
         dirty = bool(status)
         fingerprint = None
         if dirty:
-            tracked_diff = subprocess.run(
-                ["git", "diff", "--binary", "HEAD", "--", "."],
-                cwd=repository, capture_output=True, check=True,
-            ).stdout
+            tracked_diff = _git(repository, "diff", "--binary", "HEAD", "--", ".")
             digest = hashlib.sha256()
             digest.update(status)
             digest.update(b"\0EIGER_TRACKED_DIFF\0")
@@ -781,7 +790,7 @@ def command_call(args: argparse.Namespace) -> int:
     manifest = {
         "run_schema": run.manifest["run_schema"],
         "software_version": __version__,
-        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "timestamp_utc": datetime.now(UTC).isoformat(),
         "command": " ".join(sys.argv),
         "source": {
             **git_provenance,
@@ -950,7 +959,7 @@ def command_annotate(args: argparse.Namespace) -> int:
     manifest = {
         "annotate_schema": annotate_module.ANNOTATE_SCHEMA,
         "software_version": __version__,
-        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "timestamp_utc": datetime.now(UTC).isoformat(),
         "command": " ".join(sys.argv),
         "source": {**git_provenance,
                    "package_path": str(Path(__file__).resolve().parent)},
@@ -1066,7 +1075,7 @@ def command_convert(args: argparse.Namespace) -> int:
     record = {
         "format": CONVERT_FORMAT,
         "software_version": __version__,
-        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "timestamp_utc": datetime.now(UTC).isoformat(),
         "command": " ".join(sys.argv),
         "source": {
             "files": [{"path": str(p), "sha256": _sha256(p)} for p in input_paths],
@@ -1114,9 +1123,6 @@ def _overlap_summary(
     def intervals(frame: pd.DataFrame) -> dict:
         by_chrom: dict = {}
         for chrom, block in frame.groupby("chr"):
-            spans = np.sort(
-                block[["start", "end"]].to_numpy(dtype=np.int64), axis=0
-            )
             order = np.argsort(block["start"].to_numpy())
             spans = block[["start", "end"]].to_numpy(dtype=np.int64)[order]
             merged = []

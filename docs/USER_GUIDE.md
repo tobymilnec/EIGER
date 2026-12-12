@@ -797,6 +797,18 @@ changed what `--legacy` computes compared with earlier releases
 ([Migrating](#migrating-from-earlier-versions)); to reproduce the output of a
 release before 2.2, install that release.
 
+**Keep EIGER in its own environment.** The original code ships, unchanged,
+as a top-level Python package with the generic name `functions`; renaming it
+would change the code `--legacy` runs, so the name stays. Python imports
+another package or module called `functions` instead of EIGER's if one is
+installed in the same environment, is on `PYTHONPATH`, or (with
+`python -m eiger2.cli`, not the `eiger2` command) sits in the directory you
+start from. `--legacy` would then run that code, or fail. The test suite and
+the installed-wheel check fail when `functions` does not resolve to EIGER's
+copy; to check an environment yourself:
+`python -c "import functions.processing as p; print(p.__file__)"` must print
+a path next to the installed `eiger2` package.
+
 It is also faster, and at genome scale much smaller than v2.2.0. Measured on
 one Apple M3 Max with `--threads 4 --workers 4`, against 2.3.0 (which writes
 v2.2.0's bytes) on the same machine: 30.6 s to 15.2 s (2.0×) at

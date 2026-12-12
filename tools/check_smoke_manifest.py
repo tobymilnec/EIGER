@@ -3,7 +3,7 @@
 
     python tools/check_smoke_manifest.py OUT --exit-code 0 \\
         [--version 2.2.0] [--profile newer|legacy] [--mode win|adj] \\
-        [--axis-mode descriptive]
+        [--axis-mode descriptive] [--workers N] [--fast-threads N]
 
 ``OUT`` is the output directory of one ``eiger2 call``.  Used by the smoke
 targets in the root ``Makefile``, so that a green smoke target means "the run
@@ -26,7 +26,17 @@ What fails the check:
   columns filled in the default descriptive mode;
 * an input file recorded without a full SHA-256;
 * with ``--mode``, a top-level ``mode`` other than the one given, or a caller
-  profile that does not belong to it (``win``: ``newer``; ``adj``: ``legacy``).
+  profile that does not belong to it (``win``: ``newer``; ``adj``: ``legacy``);
+* with ``--workers N`` (N > 1), permutation scans that did not run on N worker
+  processes (``min(N, B)``), or a worker end state that was not checked for
+  every scan;
+* with ``--fast-threads N``, a compiled kernel the mode needs that did not
+  pass its self-test or was not called, a scan that fell back to the numpy
+  code in a worker, or a pair kernel that did not run on N threads.
+
+The last two make the installed-wheel gate's parallel smoke run prove that
+the workers and the compiled kernels actually ran, not only that the command
+exited 0 (P1 M7c).
 """
 
 from __future__ import annotations
@@ -56,6 +66,10 @@ MISSING = ("", "NA")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 #: The caller profile each mode resolves to (eiger2.MODES).
 MODE_PROFILES = {"win": "newer", "adj": "legacy"}
+#: The compiled kernels each mode's scan needs, and the one that runs threaded
+#: (eiger2.fastpath.MODE_KERNELS; also tools/differential.py).
+MODE_KERNELS = {"win": ("centre", "pair_statistic"), "adj": ("legacy_covariance",)}
+THREADED_KERNEL = {"win": "pair_statistic", "adj": "legacy_covariance"}
 
 
 def fail(message: str) -> int:
@@ -188,6 +202,15 @@ def check(args: argparse.Namespace) -> int:
         if filled:
             return fail(f"descriptive axis mode filled {filled}")
 
+    if args.workers is not None:
+        problem = _worker_problem(manifest, args.workers, completed)
+        if problem:
+            return fail(problem)
+    if args.fast_threads is not None:
+        problem = _fast_path_problem(manifest, args.fast_threads)
+        if problem:
+            return fail(problem)
+
     ratio = (manifest.get("threshold_ratio") or {}).get("observed_over_mean_permuted")
     print(f"[smoke] {manifest_path}: schema {RUN_SCHEMA}, version "
           f"{manifest.get('software_version')}, profile {profile}, mode {mode}")
@@ -196,7 +219,62 @@ def check(args: argparse.Namespace) -> int:
     print(f"[smoke] axis: mode {axis.get('mode')}, {axis.get('n_axes')} axes, "
           f"status counts {axis.get('status_counts')}")
     print(f"[smoke] threshold ratio (descriptive): {ratio}")
+    if args.workers is not None and args.workers > 1:
+        print(f"[smoke] permutation scans on {args.workers} worker processes, "
+              f"{completed} end states checked")
+    elif args.workers is not None:
+        print("[smoke] permutation scans in the calling process (1 worker)")
+    if args.fast_threads is not None:
+        print(f"[smoke] compiled kernels used (self-test passed), pair kernel "
+              f"on {args.fast_threads} threads, no worker fallback")
     return 0
+
+
+def _worker_problem(manifest: dict, workers: int, completed: int) -> str | None:
+    resolved = (manifest.get("execution") or {}).get("resolved") or {}
+    expected = max(1, min(workers, completed))
+    if resolved.get("workers") != expected:
+        return f"execution.resolved.workers is {resolved.get('workers')!r}, " \
+               f"expected {expected}"
+    if expected == 1:
+        return None
+    if resolved.get("permutation_runner") != "workers":
+        return (f"permutation_runner is {resolved.get('permutation_runner')!r}, "
+                "expected 'workers'")
+    run = resolved.get("worker_run") or {}
+    if run.get("states_checked") != completed:
+        return (f"{run.get('states_checked')!r} worker end states checked for "
+                f"{completed} scans")
+    if not (isinstance(run.get("worker_pids"), int) and run["worker_pids"] >= 1):
+        return f"no worker process recorded (worker_pids {run.get('worker_pids')!r})"
+    return None
+
+
+def _fast_path_problem(manifest: dict, threads: int) -> str | None:
+    record = (manifest.get("reproducibility") or {}).get("fast_paths") or {}
+    kernels = record.get("kernels") or {}
+    mode = manifest.get("mode")
+    if mode not in MODE_KERNELS:
+        return f"mode {mode!r} has no known compiled kernels"
+    for name in MODE_KERNELS[mode]:
+        entry = kernels.get(name) or {}
+        if not (entry.get("selftest") == "passed" and entry.get("used") is True
+                and isinstance(entry.get("calls"), int) and entry["calls"] > 0):
+            return f"compiled kernel {name} not used after a passed self-test: {entry}"
+        if entry.get("scans_without_kernel", 0):
+            return (f"compiled kernel {name}: {entry['scans_without_kernel']} "
+                    "permutation scans ran the numpy code in a worker")
+    if record.get("worker_fallback") is not False:
+        return f"worker_fallback is {record.get('worker_fallback')!r}, expected false"
+    info = record.get("threads") or {}
+    if info.get("requested") != threads:
+        return f"threads requested {info.get('requested')!r}, expected {threads}"
+    kernel = THREADED_KERNEL[mode]
+    calls = kernels[kernel]["calls"]
+    threaded = (info.get("threaded_calls") or {}).get(kernel, 0)
+    if threaded != (calls if threads > 1 else 0):
+        return f"{kernel}: {threaded} threaded of {calls} calls on {threads} threads"
+    return None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -212,6 +290,12 @@ def main(argv: list[str] | None = None) -> int:
                         help="require this caller profile")
     parser.add_argument("--mode", choices=sorted(MODE_PROFILES), default=None,
                         help="require this top-level mode and its profile")
+    parser.add_argument("--workers", type=int, default=None,
+                        help="require the permutation scans on this many "
+                             "worker processes (min(N, B))")
+    parser.add_argument("--fast-threads", type=int, default=None,
+                        help="require the compiled kernels, used after a "
+                             "passed self-test, the pair kernel on N threads")
     parser.add_argument("--axis-mode", default=None,
                         help="require this axis annotation mode")
     args = parser.parse_args(argv)

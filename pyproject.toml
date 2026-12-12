@@ -23,9 +23,9 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Bio-Informatics",
 ]
 dependencies = [
-    "numpy>=1.23",
+    "numpy>=1.23.2",
     "pandas>=1.5",
-    "scipy>=1.9",
+    "scipy>=1.9.2",
 ]
 
 [project.optional-dependencies]
@@ -53,6 +53,12 @@ version = { attr = "eiger2.__version__" }
 [tool.setuptools.packages.find]
 where = ["Python"]
 # The runtime library and the original covariance code used by --legacy.
+# `functions` keeps its generic top-level name (decision D-M7-5): renaming it
+# would touch the import path of the code --legacy runs. The risk is that
+# another `functions` package or module in the environment shadows it;
+# tests/test_m7c_tooling.py and `tools/check_wheel.py installed` fail if it
+# does, and docs/USER_GUIDE.md ("Reproducing the original EIGER caller")
+# tells users to keep EIGER in its own environment.
 include = ["eiger2*", "functions*"]
 
 [tool.pytest.ini_options]
@@ -63,18 +69,11 @@ filterwarnings = [
 
 [tool.ruff]
 line-length = 88
-target-version = "py310"
+target-version = "py311"
 src = ["Python"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "C4"]
-ignore = [
-    # "Python" is the source root declared above, not an importable module.
-    "N999",
-    # int(round(x)) is deliberate: round() on a numpy scalar returns a numpy
-    # scalar, not a Python int, and these values index arrays.
-    "RUF046",
-]
 
 [tool.ruff.lint.per-file-ignores]
 # The published 2023 implementation, whose covariance statistic --legacy runs.

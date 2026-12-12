@@ -72,7 +72,10 @@ jobs:
       # repository, checks provenance, import isolation and the absence of the
       # optional dependencies, runs the documented commands from that
       # environment's own `eiger2` executable, checks that `--legacy` refuses
-      # with the install hint, then adds `[legacy]` and runs the legacy caller.
+      # with the install hint, then adds `[fast]` (imports the compiled
+      # kernels, `eiger2 selftest --require`, `convert --codes`, then `call`
+      # with `--workers 2 --threads 2`, compared with `--workers 1
+      # --fast-paths off`), then adds `[legacy]` and runs the legacy caller.
       - name: Build, install and smoke-test the wheel
         run: make wheel-gate PYTHON=python
 
