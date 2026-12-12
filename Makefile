@@ -297,7 +297,8 @@ endef
 # default (mode win) must pass their self-test. `legacy_covariance` cannot be
 # tested without the legacy extra (its reference is functions/processing), so
 # `selftest --require` exits 1 here by design; the report must say why.
-# Fresh caches in $$TMP, exported for the rest of the gate, so no verdict from
+# Then the parallel comparison (below) runs on this install, with
+# scikit-learn shown to be absent (M7c fix F1).  Fresh caches in $$TMP, exported for the rest of the gate, so no verdict from
 # outside this run is reused.
 define smoke_fast_only
 export EIGER_CACHE_DIR="$$TMP/eiger_cache" NUMBA_CACHE_DIR="$$TMP/numba_cache" && \
@@ -309,50 +310,61 @@ assert r['random_streams']['rng_stream_matches_reference'], r['random_streams'];
 assert k['centre']['status'] == 'passed' and k['pair_statistic']['status'] == 'passed', k; \
 assert 'not importable' in k['legacy_covariance']['reason'], k['legacy_covariance']" \
     "$$TMP/selftest_fast_only.json" && \
-echo "[smoke] fast extra only: centre and pair_statistic passed; legacy_covariance needs [legacy]"
+echo "[smoke] fast extra only: centre and pair_statistic passed; legacy_covariance needs [legacy]" && \
+"$$SMOKE_PY" -c "import importlib.util as u; \
+assert u.find_spec('sklearn') is None, 'scikit-learn is installed: not a fast-only install'" && \
+echo "[smoke] fast extra only: scikit-learn is not importable" && \
+$(call smoke_parallel,fast-only)
 endef
 
-# The installed-wheel parallel run (P1 M7c F1), last in the gate, when the
-# fast and legacy extras are both installed: the kernel self-test must pass
-# (`selftest --require`, every kernel), `convert --codes` must write exact uint8
-# codes (the example rounded to 2 decimals: at most 101 distinct values), and
-# `call` on those codes with --workers 2 --threads 2 --fast-paths require must
-# have run on 2 workers and the compiled kernels on 2 threads, and give the
-# same results as the same command with --workers 1 --fast-paths off, as
-# tools/compare_runs.py defines them (the three CSVs byte for byte, and the
-# manifest).  SMOKE_FAST_ARGS is appended to the parallel run only; it is
-# empty in the gate.  A value that changes results (`--permutation-seed 2`)
-# must make the gate fail, which is how the comparison itself is tested.
+# The installed-wheel parallel comparison (P1 M7c F1), run twice: on the
+# fast-only install (numba, no scikit-learn; M7c fix F1, so a [legacy]
+# dependency leaking into the win or parallel path fails the gate), and last
+# in the gate, when the fast and legacy extras are both installed, after
+# `selftest --require` has passed every kernel.  `convert --codes` must write
+# exact uint8 codes (the example rounded to 2 decimals: at most 101 distinct
+# values), and `call` on those codes with --workers 2 --threads 2
+# --fast-paths require must have run on 2 workers and the compiled kernels on
+# 2 threads, and give the same results as the same command with --workers 1
+# --fast-paths off, as tools/compare_runs.py defines them (the three CSVs
+# byte for byte, and the manifest).  `$(1)` labels the stage and its folders.
+# SMOKE_FAST_ARGS is appended to the parallel runs only; it is empty in the
+# gate.  A value that changes results (`--permutation-seed 2`) must make the
+# gate fail, which is how the comparison itself is tested.
 SMOKE_FAST_ARGS ?=
 define smoke_fast_call
-smoke_eiger2 call --betas "$$TMP/codes/betas.codes.npy" --lut "$$TMP/codes/betas.lut.npy" \
-    --samples "$$TMP/codes/betas.samples.tsv" --locations "$$TMP/codes/betas.locations.tsv" \
+smoke_eiger2 call --betas "$$CODES/betas.codes.npy" --lut "$$CODES/betas.lut.npy" \
+    --samples "$$CODES/betas.samples.tsv" --locations "$$CODES/betas.locations.tsv" \
     --out "$$OUT" --quiet
 endef
-define smoke_fast
-echo "[smoke] eiger2 selftest --require" && \
-smoke_eiger2 selftest --require > "$$TMP/selftest.json" && \
-echo "[smoke] kernel self-test and random streams passed" && \
+define smoke_parallel
+CODES="$$TMP/codes_$(1)" && \
 "$$SMOKE_PY" -c "import sys; src = open(sys.argv[1]); dst = open(sys.argv[2], 'w'); \
 dst.write(src.readline()); \
 dst.writelines('\t'.join(v if v in ('', 'NA') else '%.2f' % float(v) \
     for v in line.rstrip('\n').split('\t')) + '\n' for line in src); dst.close()" \
     "$$DATA/betas.tsv" "$$TMP/betas_2dp.tsv" && \
 smoke_eiger2 convert --betas "$$TMP/betas_2dp.tsv" --locations "$$DATA/cpgs.tsv" \
-    --out "$$TMP/codes/betas.npy" --codes > /dev/null && \
-test -s "$$TMP/codes/betas.codes.npy" && test -s "$$TMP/codes/betas.lut.npy" && \
-echo "[smoke] eiger2 convert --codes: uint8 codes and lookup table written" && \
-OUT="$$TMP/out_fast_w2t2" && \
-echo "[smoke] eiger2 call on the codes: --workers 2 --threads 2 --fast-paths require" && \
+    --out "$$CODES/betas.npy" --codes > /dev/null && \
+test -s "$$CODES/betas.codes.npy" && test -s "$$CODES/betas.lut.npy" && \
+echo "[smoke] ($(1)) eiger2 convert --codes: uint8 codes and lookup table written" && \
+OUT="$$TMP/out_$(1)_w2t2" && \
+echo "[smoke] ($(1)) eiger2 call on the codes: --workers 2 --threads 2 --fast-paths require" && \
 { $(smoke_fast_call) --workers 2 --threads 2 --fast-paths require $(SMOKE_FAST_ARGS); \
   rc=$$?; } && \
 $(smoke_check) --profile newer --mode win --workers 2 --fast-threads 2 && \
-OUT="$$TMP/out_fast_w1_off" && \
-echo "[smoke] eiger2 call on the codes: --workers 1 --fast-paths off" && \
+OUT="$$TMP/out_$(1)_w1_off" && \
+echo "[smoke] ($(1)) eiger2 call on the codes: --workers 1 --fast-paths off" && \
 { $(smoke_fast_call) --workers 1 --fast-paths off; rc=$$?; } && \
 $(smoke_check) --profile newer --mode win --workers 1 && \
-"$$SMOKE_PY" "$(RUN_COMPARER)" "$$TMP/out_fast_w1_off" "$$TMP/out_fast_w2t2" && \
-echo "[smoke] --workers 2 --threads 2 identical to --workers 1 --fast-paths off"
+"$$SMOKE_PY" "$(RUN_COMPARER)" "$$TMP/out_$(1)_w1_off" "$$TMP/out_$(1)_w2t2" && \
+echo "[smoke] ($(1)) --workers 2 --threads 2 identical to --workers 1 --fast-paths off"
+endef
+define smoke_fast
+echo "[smoke] eiger2 selftest --require" && \
+smoke_eiger2 selftest --require > "$$TMP/selftest.json" && \
+echo "[smoke] kernel self-test and random streams passed" && \
+$(call smoke_parallel,fast+legacy)
 endef
 
 define smoke_legacy_needs_extra
