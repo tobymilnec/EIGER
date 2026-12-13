@@ -13,8 +13,9 @@ unless the item was dropped (see ``REVIEW_P1_M7ab.md``).
 * C15  ``build_cpg_reference(chromosomes=None)`` keeps chromosomes first seen
        in a later file; filters are normalised; an empty reference is an error.
 * C15d uint16 clipping keeps the methylated / total ratio.
-* B10-B14 (2)-(10): the ``annotate`` statistics items. (1) is not changed:
-       ``_paired_t`` is pinned by ``test_annotate_reproduction.py``.
+* B10-B14 (2)-(10): the ``annotate`` statistics items. (1), the paired-t
+       two-pass variance, was decided later (option b, 2026-12-13) and is
+       tested in ``test_m7e_paired_t.py``.
 """
 
 from __future__ import annotations

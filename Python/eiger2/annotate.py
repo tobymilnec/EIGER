@@ -179,12 +179,20 @@ def _zero_variance(p: np.ndarray, se: np.ndarray, mean: np.ndarray) -> np.ndarra
     return np.where(zero & _is_zero(mean), 1.0, np.where(zero, 0.0, p))
 
 
-def _paired_t(n, s1, s2):
-    """t-test of paired differences from their moments (``t_from_moments``)."""
+def _paired_t(n, s1, var):
+    """t-test of paired differences from their sum ``s1`` and their two-pass
+    variance ``var`` (ddof 1, from ``_moments``).
+
+    v2.3.0/2.3.1 used the one-pass variance ``(s2 - n * mean**2) / (n - 1)``
+    of the benchmark's ``t_from_moments``. For constant differences that
+    leaves float noise (se about 1e-9) where the two-pass variance gives 0 or
+    noise below ``DELTA_ZERO``, so the zero-variance rule now fires (M7
+    B10-B14 item 1, author decision 2026-12-13, option b). The reproduction
+    tests against the benchmark pass unchanged.
+    """
 
     with np.errstate(invalid="ignore", divide="ignore"):
         mean = s1 / n
-        var = np.maximum((s2 - n * mean * mean) / (n - 1), 0)
         se = np.sqrt(var / n)
         t = mean / se
     p = 2 * stats.t.sf(np.abs(t), np.maximum(n - 1, 1))
@@ -484,7 +492,7 @@ def _test(test: str, stage, design: _Design, testable: np.ndarray,
     if design.paired:
         n = stage["n_units"]
         d = np.where(stage["valid"], stage["diff"], 0.0)
-        t, p, se, df = _paired_t(n, d.sum(1), (d * d).sum(1))
+        t, p, se, df = _paired_t(n, d.sum(1), stage["var"])
     else:
         n1, m1, v1 = stage["moments"]["case"]
         n2, m2, v2 = stage["moments"]["reference"]
