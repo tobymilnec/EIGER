@@ -602,7 +602,7 @@ def scan_by_chromosome(
             if low_memory:
                 residuals = provider(lo, hi)
                 if not getattr(provider, "private_rows", False):
-                    residuals = np.array(residuals, dtype=float, copy=True)
+                    residuals = _scan_copy(residuals)
                 if kernels is not None:
                     residuals = FastResiduals.centre(
                         np.ascontiguousarray(residuals), kernels, fast,
@@ -690,14 +690,35 @@ def _legacy_streamed(provider, start, end, stat, processing, impute,
 
 class _RowsOf:
     """``provider(a, b)``: rows ``a:b`` of a matrix as float64 (a view if
-    possible, as in v2.2.0); ``n_columns`` sizes the streamed adj chunks."""
+    possible, as in v2.2.0); ``n_columns`` sizes the streamed adj chunks.
+
+    Who owns the rows is decided once, here, from the source's dtype, and
+    stated in ``private_rows`` (2.3.2, M7d S3):
+
+    * a float64 source is the caller's array or memory map. Its rows are
+      returned as views, ``private_rows`` is False, and a scan that works in
+      place copies them first (:func:`_scan_copy`). They are never written;
+    * any other dtype (float32 storage) is converted into a new float64
+      array that nothing else references. ``private_rows`` is True, so the
+      scan centres it in place without a second copy.
+    """
 
     def __init__(self, source: np.ndarray) -> None:
         self.source = source
         self.n_columns = int(source.shape[1])
+        self.private_rows = source.dtype != np.float64
 
     def __call__(self, a: int, b: int) -> np.ndarray:
-        return np.asarray(self.source[a:b], dtype=float)
+        if self.private_rows:
+            return np.array(self.source[a:b], dtype=np.float64, order="C", copy=True)
+        return np.asarray(self.source[a:b], dtype=np.float64)
+
+
+def _scan_copy(rows: np.ndarray) -> np.ndarray:
+    """A private float64 copy of rows the scan does not own, before it
+    centres them in place (the provider's ``private_rows`` is False)."""
+
+    return np.array(rows, dtype=float, copy=True)
 
 
 def scan_lookback(profile: CallerProfile) -> int:
