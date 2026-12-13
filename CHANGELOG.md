@@ -57,7 +57,8 @@ change and claims none.
   rows of a float32-stored matrix twice. The rows converted to float64 are
   already a private copy, so they are centred in place. Measured parent peak
   at CPGEA chr1 × 374 samples, float32 storage, B = 3, `--workers 2
-  --threads 4`: 13,260.6 MiB → 6,966.7 MiB (−6.60 GB), with byte-identical
+  --threads 4`: 13,260.6 MiB → 6,966.7 MiB, −6.6 GB parent peak (one copy
+  is 6.8 GB), with byte-identical
   outputs; worker and process-tree peaks unchanged at that shape. A float64
   input array or memory map is still copied before centring and is never
   written. Mode adj is unchanged.
