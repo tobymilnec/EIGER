@@ -4,6 +4,160 @@ All notable changes to EIGER. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [2.3.2]
+
+**Results unchanged from 2.2.0 (same guarantee as 2.3.1), now stated for
+both platforms.** On macOS arm64 and on Linux x86-64, for the same inputs and
+options in the same environment, every byte of `regions.csv` and
+`discoveries.csv` outside the `axis_*` columns, and `permutations.csv` in
+full, is identical to v2.2.0, with the compiled kernels on or off and with
+any `--threads`, `--workers` and pipeline setting. The `axis_*` columns are
+within 1e-12 × max|loading| of v2.2.0's, except a rare whole kept/deflated
+verdict flip near the cutoff, possible when there is a single candidate axis
+(k = 1); every tested real cohort run (k ≥ 6) was unchanged. This holds for
+`--legacy` (alias of `--mode adj`) too. In practice the axis loadings reach
+the CSV files only through each candidate axis's kept/deflated verdict, so
+the `axis_*` columns are either unchanged or change by a whole verdict.
+`eiger2 annotate` outputs do change: see "Changed: `annotate` statistics"
+below. 2.3.2 contains fixes and one memory reduction; it makes no speed
+change and claims none.
+
+### Fixed: `eiger2 call` (no change to its outputs)
+
+- A worker process that dies during the permutation scans (for example
+  killed for running out of memory) is now a one-line error naming the
+  permutation, a likely out-of-memory kill and fewer `--workers` as the
+  remedy, with exit 1 and no CSV written; 2.3.1 raised a raw
+  `BrokenProcessPool` traceback.
+- The workers' temporary folder in `--temp-dir` is created inside the
+  guarded block, so a failure just after it is made no longer leaves an
+  empty `eiger2-workers-*` folder behind.
+- The compiled-kernel self-test result is cached also on a `[fast]`-only
+  install (no scikit-learn). The cache records which checks ran; once a
+  skipped check becomes possible (scikit-learn installed), the self-test
+  runs again.
+- `--workers auto` sizes workers by the threads the run can really use: with
+  numba unavailable, by 1 thread, not by `--threads`.
+- The bounds on `null_quantile`, `min_paired_samples` and
+  `min_paired_fraction` are checked when a caller profile is validated
+  (Python API), before any work starts.
+- Only an input memory-mapped read-only (`mmap_mode="r"`) is shared with the
+  workers as a file. A copy-on-write map (`mmap_mode="c"`) changed in memory
+  is copied to a temporary `.npy` first, so 1 and N workers scan the same
+  values (Python API; the command line never makes such a map).
+- The inputs are hashed, and a `.convert.json` beside a `.npy` is read,
+  before the compute instead of after it. A malformed `.convert.json` (for
+  example without `source`) is recorded as an error in the manifest's
+  `converted_from` instead of stopping the run after the compute.
+- When `call` runs from a source checkout, each `git` call that records the
+  provenance is limited to 10 s. A hung `git` costs about 20 s in practice
+  (up to about 30 s), and the commit and dirty state are then recorded as
+  unknown; a run outside a checkout records the same.
+- Memory (M7d S3): mode win's low-memory observed scan no longer copies the
+  rows of a float32-stored matrix twice. The rows converted to float64 are
+  already a private copy, so they are centred in place. Measured parent peak
+  at CPGEA chr1 × 374 samples, float32 storage, B = 3, `--workers 2
+  --threads 4`: 13,260.6 MiB → 6,966.7 MiB (−6.60 GB), with byte-identical
+  outputs; worker and process-tree peaks unchanged at that shape. A float64
+  input array or memory map is still copied before centring and is never
+  written. Mode adj is unchanged.
+
+### Fixed: other commands and the Python API
+
+- `eiger2 compare` reads `chr` as text, so a numeric-only chromosome column
+  (`1`) matches `1` in a file that also has `X`.
+- `eiger2 annotate --storage-dtype float32|float64` reads a float32 `.npy`
+  from `eiger2 convert`; the error for a float32 input without it names that
+  option.
+- `--locations` and the `chr` column of `--matrix` keep a chromosome named
+  `NA` (pandas read it as missing); other spellings parse as in 2.3.1, so
+  `call` outputs are unchanged.
+- `io.build_cpg_reference(chromosomes=None)` takes chromosome names from
+  every coverage file, not only the first; a chromosome filter is normalised
+  (`chr1` matches `1`).
+- uint16 count storage (`eiger2 convert` from coverage files): a CpG with a
+  depth above 65,535 is scaled so that its methylated fraction is kept
+  (within 1/65,535); 2.3.1 clipped only the total.
+
+### Changed: now an error instead of a silent wrong result
+
+- A headerless `--matrix` whose third column is not a whole-number `end`
+  (for example `chr, start`, then samples) is an error asking for a header
+  row; 2.3.1 took the first sample as `end`.
+- A `--betas` or `--matrix` column named like a coordinate (`POS`, `index`,
+  `start`, …) that holds values in [0, 1], or is all missing, could be a
+  sample: it is an error asking to rename it. Real coordinate columns are
+  still dropped from `--betas`, now with a `[eiger2] note:` line.
+- `eiger2 convert` without `--codes` refuses to leave stale
+  `X.codes.npy`/`X.lut.npy` files from an earlier `--codes` run beside the
+  new output; `--force` removes them.
+- An empty CpG reference (`build_cpg_reference`, for example a chromosome
+  filter that matches nothing) is an error.
+- `eiger2 annotate`: duplicate matrix sample names, and `--min-delta` that is
+  not a finite number ≥ 0, are errors.
+
+### Changed: `annotate` statistics (these change `eiger2 annotate` outputs)
+
+`eiger2 annotate` (new in 2.3.0) has no identity guarantee. These changes
+alter its p-values, q-values, flags or counts; results made with 2.3.0 or
+2.3.1 should be re-run. The CPGEA reproduction tests
+(`tests/test_annotate_reproduction.py`) pass unchanged.
+
+- Paired t-test: the variance of the pair differences is now the two-pass
+  variance (deviations from the mean), not the one-pass
+  `(Σd² − n·mean²)/(n − 1)` of the benchmark's `t_from_moments`. Constant
+  differences now give a variance of 0 (or float noise below 1e-12), so the
+  zero-variance rule applies (`degenerate_variance`, p = 0 for a nonzero
+  mean); 2.3.1 left noise (standard error about 1e-9) and reported a huge
+  t. Elsewhere paired-t p-values move by at most about 2e-12 (relative) in
+  the reproduction tests.
+- Zero checks use |x| ≤ 1e-12 instead of `== 0` (the zero-variance rule of
+  the t-tests, `degenerate_variance`, the intervals and the Wilcoxon
+  all-zero test): a mean difference of float noise (for example 5.6e-17)
+  with zero variance gives p = 1, not p = 0. This departs from the frozen
+  `t_from_moments` when 0 < |standard error| ≤ 1e-12.
+- Mann–Whitney uses scipy's `method="auto"` (exact at small n) instead of
+  the asymptotic p-value, so its p-values change at small n.
+- Two-stage mode with `--max-q 1` (no q-value filter) no longer applies
+  0.05.
+- Two-stage mode prints a winner's-curse note when the validation samples
+  were also used to call the regions.
+- Blocking by a derived label also clears `test`, `statistic` and the
+  intervals and removes the regions from `tested` and the BH family.
+- A missing or blank pair key is dropped and counted in
+  `incomplete_pairs_dropped`, and blank keys are never paired with each
+  other. The count is per sample: one for each sample without a usable
+  key and one for each sample left without its partner, so a single
+  missing key can add 2.
+- Confidence intervals are reported only for testable regions (NaN
+  elsewhere).
+
+### Changed: packaging and release tooling
+
+- Lowest supported dependencies: `numpy>=1.23.2`, `scipy>=1.9.2` (the first
+  releases with Python 3.11 wheels). Ruff targets Python 3.11.
+- The top-level `functions` package (the original code that `--legacy`
+  runs) keeps its name. A test and the installed-wheel check fail if
+  another `functions` shadows it; the user guide explains the risk.
+- `make wheel-gate` also imports `eiger2.parallel`, `eiger2.fastpath` and
+  `eiger2._kernels` from the wheel, and runs, on a `[fast]`-only and then a
+  `[fast,legacy]` install, `convert --codes` followed by `call --workers 2
+  --threads 2 --fast-paths require`, which must match `--workers 1
+  --fast-paths off` byte for byte. The Makefile runs recipes under bash with
+  `pipefail` and quotes every path.
+- The manifest note on blocked axis loadings (`memory.paths.axis_loadings.note`)
+  depends on the self-test verdict: a `failed` or `inconclusive` self-test no
+  longer records "Tested on macOS arm64 (Accelerate): identical". Every note
+  ends with the guarantee above.
+- `tests/test_legacy_lock.py`: on Linux x86-64 the lock compares the `axis_*`
+  columns and the manifest's axis block within 1e-12 × the largest
+  magnitude of the column or list, and every other byte exactly
+  (`permutations.csv` always exactly); a verdict flip fails. macOS arm64
+  stays byte for byte. The Linux golden set from v2.2.0 is generated on
+  Linux (`tools/legacy_golden.py generate`, which now also stores each
+  case's v2.2.0 axis block) and is not in this release; until it is added
+  the lock skips on Linux, as before.
+
 ## [2.3.1]
 
 **Results unchanged from 2.2.0 and 2.3.0.** For the same inputs and options,

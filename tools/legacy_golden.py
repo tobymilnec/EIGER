@@ -41,6 +41,19 @@ all with ``--fdr-replicates 3`` and the default seeds. Compared files:
 The chr21 n = 100, B = 3 part of the golden set is generated outside the repo
 (``EIGER_benchmarks/04_paper1/references/legacy_golden_chr21/``); only its
 SHA-256 sums are stored here (``chr21_n100_B3.sha256``).
+
+Axis columns on Linux (author decision 2026-12-13, A1/Q1 option b). Since the
+P1 M6 fix (Path T) the axis loadings of a large matrix are computed in row
+blocks. On Linux x86-64 (OpenBLAS) blocks can differ from v2.2.0's one call in
+the last bits. On the platforms in ``AXIS_BOUNDED_PLATFORMS`` the lock therefore
+compares the ``axis_*`` columns of ``regions.csv`` and ``discoveries.csv``, and
+the manifest's axis block, within the Path T bound (``AXIS_RELATIVE_BOUND`` x
+the largest magnitude in the compared column or list), and every other byte
+exactly (``compare_csv_axis_bounded``, ``compare_axis_block``). A text or
+integer change in an axis field (a kept/deflated verdict flip) is never within
+the bound. ``generate`` also stores each case's v2.2.0 axis block
+(``axis_block.json``); the macOS arm64 set predates that and stays byte for
+byte.
 """
 
 from __future__ import annotations
@@ -49,6 +62,7 @@ import argparse
 import concurrent.futures as cf
 import hashlib
 import json
+import math
 import os
 import platform
 import subprocess
@@ -80,6 +94,18 @@ VARIANTS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
         ("--legacy", "--mask-mode", "mask-fixed"),
     ),
 }
+#: Platforms whose lock compares the ``axis_*`` columns and the manifest's axis
+#: block within the Path T bound, and every other byte exactly (author decision
+#: 2026-12-13, A1/Q1 option b). macOS arm64 is not listed: its golden set still
+#: matches byte for byte, so its lock stays byte for byte.
+AXIS_BOUNDED_PLATFORMS = frozenset({"linux-x86_64"})
+#: The Path T bound, ``eiger2.core.LOADING_BLOCKED_BOUND``: a value may differ by
+#: at most this times the largest magnitude in its column (CSV) or list (axis
+#: block). Kept here as a literal so the tool needs no ``eiger2`` import; a test
+#: asserts the two are equal.
+AXIS_RELATIVE_BOUND = 1e-12
+#: v2.2.0's manifest ``axis`` block of each case, stored by ``generate``.
+AXIS_BLOCK = "axis_block.json"
 THREAD_VARIABLES = (
     "OMP_NUM_THREADS",
     "OPENBLAS_NUM_THREADS",
@@ -181,6 +207,166 @@ def run_one(
     )
     (out.parent / f"{out.name}.stderr").write_text(r.stderr)
     return r.returncode
+
+
+def axis_bounded(key: str | None = None) -> bool:
+    """Does this platform's lock compare axis fields within the bound?"""
+    return (key or platform_key()) in AXIS_BOUNDED_PLATFORMS
+
+
+def _csv_fields(line: bytes) -> list[bytes]:
+    """The raw fields of one CSV line (double quotes respected, bytes kept)."""
+    fields, start, quoted = [], 0, False
+    for i, ch in enumerate(line):
+        if ch == 0x22:  # "
+            quoted = not quoted
+        elif ch == 0x2C and not quoted:  # ,
+            fields.append(line[start:i])
+            start = i + 1
+    fields.append(line[start:])
+    return fields
+
+
+def _number(field: bytes) -> float | None:
+    try:
+        return float(field)
+    except ValueError:
+        return None
+
+
+def compare_csv_axis_bounded(
+    golden: bytes, candidate: bytes, bound: float = AXIS_RELATIVE_BOUND
+) -> list[str]:
+    """Problems of ``candidate`` against ``golden`` with the axis bound.
+
+    Every byte outside the ``axis_*`` fields must be equal: the header, the
+    line endings, the number of lines and fields, and every non-axis field. An
+    ``axis_*`` field that differs must be a finite number on both sides, within
+    ``bound`` x the largest finite magnitude of that column in ``golden``. A
+    text, missing or non-finite value that differs (``NA``, a status, a
+    verdict) is a problem. Returns an empty list when the files agree.
+    """
+    if golden == candidate:
+        return []
+    g_lines, c_lines = golden.split(b"\n"), candidate.split(b"\n")
+    if len(g_lines) != len(c_lines):
+        return [f"{len(c_lines)} lines, golden {len(g_lines)}"]
+    if g_lines[0] != c_lines[0]:
+        return ["header differs"]
+    names = [f.decode("utf-8", "replace") for f in _csv_fields(g_lines[0])]
+    axis = {i for i, n in enumerate(names) if n.strip('"').startswith("axis_")}
+    scale = dict.fromkeys(axis, 0.0)
+    for line in g_lines[1:]:
+        fields = _csv_fields(line)
+        for i in axis:
+            v = _number(fields[i]) if i < len(fields) else None
+            if v is not None and math.isfinite(v):
+                scale[i] = max(scale[i], abs(v))
+    problems = []
+    for k, (g, c) in enumerate(zip(g_lines, c_lines, strict=True), start=1):
+        if g == c:
+            continue
+        gf, cf = _csv_fields(g), _csv_fields(c)
+        if len(gf) != len(cf) or len(gf) != len(names):
+            problems.append(f"line {k}: {len(cf)} fields, golden {len(gf)}")
+            continue
+        for i, (a, b) in enumerate(zip(gf, cf, strict=True)):
+            if a == b:
+                continue
+            where = f"line {k} {names[i]}"
+            if i not in axis:
+                problems.append(f"{where}: {b!r} != golden {a!r} (exact column)")
+                continue
+            x, y = _number(a), _number(b)
+            if x is None or y is None or not (math.isfinite(x) and math.isfinite(y)):
+                problems.append(f"{where}: {b!r} != golden {a!r} (not a number "
+                                "within the bound: a status or verdict change)")
+            elif abs(x - y) > bound * scale[i]:
+                problems.append(f"{where}: |{y!r} - {x!r}| = {abs(x - y):.3g} > "
+                                f"{bound:g} x max|column| {scale[i]:.6g}")
+    return problems
+
+
+def _is_number(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def compare_axis_block(
+    golden, candidate, bounded: bool, bound: float = AXIS_RELATIVE_BOUND
+) -> list[str]:
+    """Problems of a manifest ``axis`` block against v2.2.0's.
+
+    Byte-for-byte platforms (``bounded`` False) need equal JSON values. With
+    ``bounded``, keys, list lengths, text, booleans and integers must still be
+    equal, and a float may differ by at most ``bound`` x the largest magnitude
+    of the list it is in (or its own magnitude, outside a list).
+    """
+    if not bounded:
+        return [] if golden == candidate else ["axis block differs"]
+    problems: list[str] = []
+
+    def walk(g, c, path, scale):
+        if isinstance(g, dict) and isinstance(c, dict):
+            if sorted(g) != sorted(c):
+                problems.append(
+                    f"{path or '.'}: keys {sorted(c)} != golden {sorted(g)}")
+                return
+            for k in g:
+                walk(g[k], c[k], f"{path}.{k}", None)
+        elif isinstance(g, list) and isinstance(c, list):
+            if len(g) != len(c):
+                problems.append(f"{path}: {len(c)} items, golden {len(g)}")
+                return
+            nums = [abs(v) for v in g if _is_number(v) and math.isfinite(v)]
+            s = max(nums, default=0.0)
+            for i, (a, b) in enumerate(zip(g, c, strict=True)):
+                walk(a, b, f"{path}[{i}]", s)
+        elif (_is_number(g) and _is_number(c)
+              and (isinstance(g, float) or isinstance(c, float))):
+            s = abs(g) if scale is None else scale
+            if g != c and not (math.isfinite(g) and math.isfinite(c)
+                               and abs(g - c) <= bound * s):
+                problems.append(f"{path}: {c!r} != golden {g!r} (bound {bound:g} "
+                                f"x {s:.6g})")
+        elif type(g) is not type(c) or g != c:
+            problems.append(f"{path}: {c!r} != golden {g!r}")
+
+    walk(golden, candidate, "", None)
+    return problems
+
+
+def compare_case(
+    golden_case: Path, candidate_case: Path, bounded: bool,
+    manifest: dict | None = None,
+) -> list[str]:
+    """Problems of one candidate run folder against its golden folder.
+
+    ``FILES`` must be present in both or neither. ``permutations.csv`` is
+    always compared byte for byte; ``regions.csv`` and ``discoveries.csv``
+    byte for byte unless ``bounded``, then with ``compare_csv_axis_bounded``.
+    When the golden folder holds ``AXIS_BLOCK`` and ``manifest`` is given,
+    the manifest's ``axis`` block is compared with ``compare_axis_block``.
+    """
+    problems = []
+    for f in FILES:
+        g, c = golden_case / f, candidate_case / f
+        if g.exists() != c.exists():
+            problems.append(f"{f}: present golden={g.exists()} candidate={c.exists()}")
+            continue
+        if not g.exists():
+            continue
+        gb, cb = g.read_bytes(), c.read_bytes()
+        if gb == cb:
+            continue
+        if bounded and f != "permutations.csv":
+            problems += [f"{f}: {p}" for p in compare_csv_axis_bounded(gb, cb)]
+        else:
+            problems.append(f"{f}: bytes differ")
+    block = golden_case / AXIS_BLOCK
+    if manifest is not None and block.exists():
+        problems += [f"axis block: {p}" for p in compare_axis_block(
+            json.loads(block.read_text()), manifest.get("axis"), bounded)]
+    return problems
 
 
 def sha256(p: Path) -> str:
@@ -301,6 +487,13 @@ def generate(reference_python: str, out: Path, jobs: int) -> int:
                 if src.exists():
                     dst.joinpath(f).write_bytes(src.read_bytes())
                     sums.append(f"{sha256(dst / f)}  {name}/{f}")
+            manifest = runs / name / "run_manifest.json"
+            if manifest.exists():
+                block = json.loads(manifest.read_text()).get("axis")
+                if block is not None:
+                    dst.joinpath(AXIS_BLOCK).write_text(
+                        json.dumps(block, indent=1, sort_keys=True) + "\n")
+                    sums.append(f"{sha256(dst / AXIS_BLOCK)}  {name}/{AXIS_BLOCK}")
         (out / "exit_codes.json").write_text(
             json.dumps(status, indent=1, sort_keys=True) + "\n"
         )

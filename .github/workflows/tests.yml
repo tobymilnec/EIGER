@@ -166,6 +166,8 @@ jobs:
           tests/test_parallel_permutations.py
       # Skips (with its reason) until the Linux golden set made by v2.2.0 on
       # CSD3 (P1 bundle H0b) is added under tests/fixtures/legacy_golden/.
+      # On Linux the lock then compares the axis_* columns and the axis block
+      # within the Path T bound and every other byte exactly (P1 M7e).
       - name: Legacy lock
         run: python -m pytest -q -rs tests/test_legacy_lock.py
       # Diagnostic only (P1 M6 fix): one whole gemm against row-blocked calls

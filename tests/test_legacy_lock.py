@@ -21,6 +21,16 @@ processes, P1 M3).
 The golden files are FROZEN: nobody regenerates them to make this test pass.
 A failure is a stop for the author, whatever the cause.
 
+On the platforms in ``legacy_golden.AXIS_BOUNDED_PLATFORMS`` (Linux x86-64;
+author decision 2026-12-13, A1/Q1 option b) the ``axis_*`` columns of
+``regions.csv`` and ``discoveries.csv`` and the manifest's axis block (stored
+as ``axis_block.json`` in golden sets made since P1 M7e) are compared within
+the Path T bound, 1e-12 x the largest magnitude of the column or list, and
+every other byte exactly; ``permutations.csv`` is always exact. A kept/deflated
+verdict flip is not within the bound and fails. macOS arm64 stays byte for
+byte. The comparison itself is tested on any platform in
+``test_legacy_lock_bounded.py``.
+
 The chr21 n = 100, B = 3 part needs the CPGEA pilot and the frozen benchmark
 driver; it runs when ``EIGER_LEGACY_CHR21`` names the pilot input folder
 (``.../tool_inputs/pilot100__chr21``) and ``EIGER_CPGEA_DRIVER`` the driver.
@@ -46,6 +56,8 @@ sys.path.insert(0, str(ROOT / "tools"))
 import legacy_golden as lg  # noqa: E402
 
 GOLDEN = lg.golden_dir()
+#: compare axis fields within the Path T bound on this platform (else bytes)
+AXIS_BOUNDED = lg.axis_bounded()
 pytestmark = pytest.mark.skipif(
     not GOLDEN.exists(),
     reason=f"no legacy golden set for platform {lg.platform_key()} "
@@ -176,6 +188,13 @@ def test_golden_set_is_intact():
     assert sorted(sums[1::2]) == sorted(
         f"{d}/{f}" for d in datasets for f in lg.INPUT_FILES
     )
+    if AXIS_BOUNDED:
+        # The bounded lock compares the axis block too, so the golden set must
+        # hold v2.2.0's block for every case that ran (generate stores it).
+        codes = json.loads((GOLDEN / "exit_codes.json").read_text())
+        missing = [n for n, rc in codes.items()
+                   if rc == 0 and not (GOLDEN / n / lg.AXIS_BLOCK).is_file()]
+        assert not missing, f"no {lg.AXIS_BLOCK} in golden cases {missing}"
 
 
 def test_legacy_identical_to_v220_golden(candidate_runs):
@@ -191,18 +210,14 @@ def test_legacy_identical_to_v220_golden(candidate_runs):
         if codes[name] != expected[name]:
             diffs.append(f"{name}: exit {codes[name]} != golden {expected[name]}")
             continue
-        for f in lg.FILES:
-            g, c = GOLDEN / name / f, runs / name / f
-            if g.exists() != c.exists():
-                diffs.append(
-                    f"{name}/{f}: present golden={g.exists()} candidate={c.exists()}"
-                )
-            elif g.exists() and g.read_bytes() != c.read_bytes():
-                diffs.append(f"{name}/{f}: bytes differ")
         manifest = runs / name / "run_manifest.json"
-        if codes[name] == 0 and manifest.exists():
-            diffs += [f"{name}: {p}" for p in
-                      _check_kernel(json.loads(manifest.read_text()), fast)]
+        record = (json.loads(manifest.read_text())
+                  if codes[name] == 0 and manifest.exists() else None)
+        # Byte for byte, or (AXIS_BOUNDED) axis fields within the Path T bound
+        diffs += [f"{name}/{p}" for p in
+                  lg.compare_case(GOLDEN / name, runs / name, AXIS_BOUNDED, record)]
+        if record is not None:
+            diffs += [f"{name}: {p}" for p in _check_kernel(record, fast)]
             ran += 1
     assert not diffs, (f"LEGACY DRIFT, --fast-paths {fast} (stop for the author):\n"
                        + "\n".join(diffs))
@@ -231,6 +246,27 @@ def test_legacy_and_mode_adj_parse_identically_without_notes():
 CHR21 = os.environ.get("EIGER_LEGACY_CHR21")
 DRIVER = os.environ.get("EIGER_CPGEA_DRIVER")
 CHR21_SUMS = GOLDEN / "chr21_n100_B3.sha256"
+#: On an axis-bounded platform, the folder of v2.2.0's chr21 outputs
+#: (``<variant>/<file>``, hashing to ``CHR21_SUMS``; ``<variant>/axis_block.json``
+#: optional). Needed only when a candidate file's hash differs from the sum.
+CHR21_GOLDEN = os.environ.get("EIGER_LEGACY_CHR21_GOLDEN")
+
+
+def _chr21_problems(variant: str, f: str, out: Path, sums: dict) -> list[str]:
+    """Hash first; on an axis-bounded platform, a differing CSV is compared
+    with v2.2.0's file under the bound (the golden file must hash to its sum)."""
+    if _sha(out / f) == sums[f"{variant}/{f}"]:
+        return []
+    if not AXIS_BOUNDED or f == "permutations.csv":
+        return [f"{f}: sha256 differs"]
+    if not CHR21_GOLDEN:
+        return [f"{f}: sha256 differs; set EIGER_LEGACY_CHR21_GOLDEN to v2.2.0's "
+                "chr21 outputs for the bounded axis comparison"]
+    golden = Path(CHR21_GOLDEN) / variant / f
+    if not golden.is_file() or _sha(golden) != sums[f"{variant}/{f}"]:
+        return [f"{f}: {golden} missing or not the file of {CHR21_SUMS.name}"]
+    return [f"{f}: {p}" for p in lg.compare_csv_axis_bounded(
+        golden.read_bytes(), (out / f).read_bytes())]
 #: same profile as the M0 references (RELEASE_SPECS/validation_m4/run_pair.sh, arm adj)
 CHR21_BASE = (
     "--fdr-replicates",
@@ -323,11 +359,13 @@ def test_legacy_chr21_identical_to_v220_golden(variant, fast, tmp_path):
         env=lg.clean_env(str(ROOT / "Python"), extra=_fast_args(fast)[1]),
     )
     assert r.returncode == 0, r.stderr[-2000:]
-    for f in lg.FILES:
-        assert _sha(out / f) == sums[f"{variant}/{f}"], (
-            f"LEGACY DRIFT chr21 {variant}/{f} fast-paths {fast} "
-            "(stop for the author)"
-        )
-    problems = _check_kernel(json.loads((out / "run_manifest.json").read_text()),
-                             fast)
+    drift = [p for f in lg.FILES for p in _chr21_problems(variant, f, out, sums)]
+    record = json.loads((out / "run_manifest.json").read_text())
+    block = Path(CHR21_GOLDEN or "/nonexistent") / variant / lg.AXIS_BLOCK
+    if AXIS_BOUNDED and block.is_file():
+        drift += [f"axis block: {p}" for p in lg.compare_axis_block(
+            json.loads(block.read_text()), record.get("axis"), AXIS_BOUNDED)]
+    assert not drift, (f"LEGACY DRIFT chr21 {variant} fast-paths {fast} "
+                       "(stop for the author):\n" + "\n".join(drift))
+    problems = _check_kernel(record, fast)
     assert not problems, problems

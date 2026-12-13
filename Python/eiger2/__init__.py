@@ -13,7 +13,7 @@ a result. See :mod:`eiger2.coordination`, :mod:`eiger2.execution` and
 :mod:`eiger2.axis`.
 """
 
-__version__ = "2.3.1"
+__version__ = "2.3.2"
 
 from .axis import annotate_axes
 from .coordination import (

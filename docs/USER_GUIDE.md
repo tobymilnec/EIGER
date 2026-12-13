@@ -1,6 +1,6 @@
 # EIGER user guide
 
-This guide covers EIGER 2.3.1: installation, inputs, `eiger2 call` and its
+This guide covers EIGER 2.3.2: installation, inputs, `eiger2 call` and its
 options, the output files, how to read the results, runtime and memory,
 running on a cluster, `eiger2 annotate`, `eiger2 convert`, the Python API,
 reproducing the original EIGER caller and migration from earlier versions.
@@ -9,9 +9,9 @@ The [README](../README.md) is the short version.
 ## Installation
 
 ```sh
-pip install eiger-2.3.1-py3-none-any.whl                # default: numpy, pandas, scipy
-pip install "./eiger-2.3.1-py3-none-any.whl[legacy]"    # also numba, scikit-learn
-pip install "./eiger-2.3.1-py3-none-any.whl[fast]"      # numba only: the compiled kernels
+pip install eiger-2.3.2-py3-none-any.whl                # default: numpy, pandas, scipy
+pip install "./eiger-2.3.2-py3-none-any.whl[legacy]"    # also numba, scikit-learn
+pip install "./eiger-2.3.2-py3-none-any.whl[fast]"      # numba only: the compiled kernels
 pip install ".[legacy,dev]"                                # from a checkout, with tests
 ```
 
@@ -20,54 +20,74 @@ Python 3.11 or later. The default install is enough for everything except
 install hint. With numba installed (`[fast]` or `[legacy]`), runs use the
 compiled kernels, which give the same bytes as the numpy code and are faster
 ([Runtime and memory](#runtime-and-memory)).
+`eiger2 selftest --require` checks all three compiled kernels, including the
+`--mode adj` kernel, whose reference is the original code and needs
+scikit-learn: it passes only with the `[legacy]` extra installed, and exits 1
+by design on a `[fast]`-only install (where `eiger2 selftest` without
+`--require` reports the `win` kernels and marks the `adj` check as failed for
+lack of its reference).
 `environment.yml` describes an equivalent conda environment.
 
-**Reproducibility guarantee.** For the same inputs and options, EIGER 2.3.1
-(like 2.3.0) writes primary outputs that are byte-identical to v2.2.0 run in
-the *same environment*: the same numpy feature release (x.y), numba version,
-pandas version, BLAS library and BLAS thread setting, on the same platform.
-This holds for every `--fast-paths` setting, every `--threads` and
-`--workers` count and with or without the permutation pipeline: these
-options change how a run executes, never what it computes (each thread or
-worker repeats the serial arithmetic on its own share of the work, and no
-floating-point sum is split between them). The guarantee is per platform.
-Two platforms (for example macOS arm64 with Accelerate and Linux x86-64 with
-OpenBLAS) can differ in the last bits of BLAS results; in the CPGEA genome
-this changed only the descriptive `axis_effect` columns, by at most
-3.1e-14, and no region, score, q-value or permutation row.
+**Reproducibility guarantee.** For the same inputs and options, EIGER 2.3.2
+(like 2.3.0 and 2.3.1) writes primary outputs that are byte-identical to
+v2.2.0 run in the *same environment*: the same numpy feature release (x.y),
+numba version, pandas version, BLAS library and BLAS thread setting, on the
+same platform, with one exception for the descriptive `axis_*` columns
+(below). This holds for every `--fast-paths` setting, with or without the
+permutation pipeline, and for any `--threads` and `--workers` count by
+design: these options change how a run executes, never what it computes
+(each thread or worker repeats the serial arithmetic on its own share of the
+work, and no floating-point sum is split between them). It is tested at 1,
+2, 4 and 16 threads and at 1, 2, 3, 4 and 8 workers. The guarantee is per
+platform. Two platforms (for example macOS arm64 with Accelerate and Linux
+x86-64 with OpenBLAS) can differ in the last bits of BLAS results; in the
+CPGEA genome this changed only the descriptive `axis_effect` columns, by at
+most 3.1e-14, and no region, score, q-value or permutation row.
 
-*One exception within a platform: the axis annotations.* Since 2.3.0 the
-axis step computes its genomic loadings in row blocks rather than holding a
-second, filled copy of the matrix (about 21 GB at genome scale). A
-self-test compares the blocks with one call on the first rows; it cannot
-compare them with one call on the whole matrix without that copy. Its
-window is built from informative rows (at least half the samples nonzero
-after centring), since all-missing, constant and one-sample rows give the same
-bits in any order; its verdict is `passed`, `failed` or `inconclusive` (too
-few informative rows). Whatever the verdict, a matrix of more than four blocks
-is computed in blocks: the run never falls back to the whole filled matrix.
-- On macOS arm64 (Accelerate) blocks that pass the self-test have matched
-  one whole call in every tested case: the guarantee above holds in full for
-  those runs (all tested cohort runs, including the CPGEA genome). With a
-  single candidate axis the self-test fails there too and the `axis_*`
-  columns may differ in the last bits, as below.
-- On Linux x86-64 (OpenBLAS) some blocks pass it and still differ in the last
-  bits. The `axis_*` columns of `regions.csv` and `discoveries.csv` and the
-  manifest's `axis` block may then differ from v2.2.0 in the last bits: the
-  largest loading difference measured was 2.8e-16 of the largest loading
-  (tested bound 1e-12), and no kept/deflated axis verdict changed in any
-  measured case. A candidate axis whose `loading_concentration` lies within
-  rounding of the cutoff could in principle change verdict, which changes
-  that run's axis columns more than in the last bits.
-- Everything else (regions, scores, q-values, selections, every non-axis
-  column and `permutations.csv`) does not depend on the axis step and is
-  byte-identical on every platform.
+*The exception: the axis annotations.* On macOS arm64 and on Linux x86-64
+alike:
+- **Exact:** every byte of `regions.csv` and `discoveries.csv` outside the
+  `axis_*` columns, and `permutations.csv` in full, is identical to v2.2.0.
+- **Within a bound:** the `axis_*` columns are within 1e-12 × max|loading| of
+  v2.2.0's, except a rare whole kept/deflated verdict flip near the cutoff,
+  possible when there is a single candidate axis (k = 1). Every tested real
+  cohort run (k ≥ 6; CPGEA chr21 at 100 and 374 samples, the 100-sample
+  genome) was unchanged.
+
+This applies to `--legacy` and `--mode adj` as to mode `win`. Why: since
+2.3.0 the axis step computes its genomic loadings in row blocks rather than
+holding a second, filled copy of the matrix (about 21 GB at genome scale),
+and a BLAS library can give a block other last bits than one call on the
+whole matrix. The largest loading difference measured was 2.8e-16 ×
+max|loading| on Linux (OpenBLAS) and 3.55e-16 on macOS (k = 1), against the
+tested bound of 1e-12, and no verdict changed in any measured case. The
+loadings reach the CSV files only through each candidate axis's
+kept/deflated verdict, so in practice the `axis_*` columns are either
+unchanged or change by a whole verdict, when a candidate's
+`loading_concentration` sits within rounding of the cutoff; they do not
+drift in the last bits. The manifest's `axis` block follows the same rule
+(its `loading_concentration` is rounded to 4 decimals, so a value on a
+rounding edge can move in the 4th decimal).
+- A matrix of at most four blocks (65,536 rows or more each) gets one call,
+  as in v2.2.0. A larger one is always computed in blocks, after a self-test
+  that compares the blocks with one call on a window of informative rows (at
+  least half the samples nonzero after centring); it cannot compare them with
+  one call on the whole matrix without that copy. Its verdict is `passed`,
+  `failed` or `inconclusive` (too few informative rows). Whatever the
+  verdict, the run never falls back to the whole filled matrix. On macOS
+  arm64 (Accelerate), blocks that pass the self-test have matched one whole
+  call in every tested case; with a single candidate axis it fails there.
+  On Linux x86-64 (OpenBLAS) some blocks pass it and still differ in the last
+  bits.
 - How to read a run: `memory.paths.axis_loadings` in `run_manifest.json`.
   `verified_identical_to_one_call: true` means the loadings came from one
   call, as in v2.2.0 (`method` `whole`); `false` means blocked loadings,
-  whose identity to v2.2.0 is not verified on that machine (a `note` says
-  so; `self_test` gives the verdict, and `reason` explains a `failed` or
-  `inconclusive` one). `--axis-annotations off` skips the step. The primary outputs are
+  whose identity to v2.2.0 is not verified on that machine. `self_test`
+  gives the verdict, `reason` explains a `failed` or `inconclusive` one, and
+  `note` states the guarantee above, worded for the verdict.
+  `--axis-annotations off` skips the step.
+
+The primary outputs are
 `regions.csv`, `discoveries.csv`, `permutations.csv`,
 `null_region_scores.npz` and the manifest's result blocks; the exact rule is
 `tools/compare_runs.py`, which ignores only run metadata (times, paths,
@@ -236,7 +256,7 @@ One row per candidate region, in genomic order. `NA` marks a missing value.
 | `axis_status` | how far the axis analysis got for this region (table below) |
 | `axis_n_axes` | genome-wide sample axes used |
 | `axis_n_samples_tested` | samples observing at least half the region's CpGs |
-| `axis_index` | which axis `axis_effect` refers to (0-based) |
+| `axis_index` | which axis `axis_effect` refers to (0-based); 0 also when no axis passes the selection margin (below) |
 | `axis_effect` | beta-scale p10→p90 contrast along that axis |
 | `axis_effect_se` | its standard error (HC3, delta method) |
 | `axis_effect_lower`, `axis_effect_upper` | its interval (95%, Bonferroni-corrected over 2 × `axis_n_axes`) |
@@ -365,6 +385,16 @@ The standard error and interval describe the contrast along the axis
 estimated in this run, treating that axis and its percentiles as fixed. They
 are not an interval for a population-level axis.
 
+`axis_index` is 0 when no axis passes the selection margin; read it with
+`axis_effect` and the margin columns. The reported axis is the one whose
+one-sided test of |effect| > 0.10 (both directions of every axis) gives the
+smallest Bonferroni-corrected p-value, and ties go to the first axis. When
+every axis's effect lies within ±0.10, every corrected p-value is 1, so the
+first axis, `axis_index` 0, is reported: that is not evidence that axis 0
+fits best. A reported `axis_effect` within ±0.10 marks that case;
+`axis_effect_lower` and `axis_effect_upper` show how far it is from the
+margin. (In the experimental mode `axis_pvalue` is then 1.)
+
 `--axis-annotations experimental-inference` adds `axis_pvalue`, `axis_qvalue`
 and `axis_supported`. The test is of |effect| > 0.10 across both directions
 of every axis, with Benjamini–Hochberg over all candidates. It runs only for
@@ -436,10 +466,12 @@ Peak memory no longer grows with a second copy of the matrix. Since 2.3.0:
 
 The arithmetic is unchanged, so the results are identical to v2.2.0's (the
 permutation draws the same random numbers in the same order). The blocked
-axis loadings depend on the BLAS library giving the same bits for a block
-as for one call on the whole matrix, so each run first checks this on its
-own data; if the check fails, it falls back to one call (and v2.2.0's
-memory) and says so on stderr and in `memory.paths`.
+axis loadings are the one exception: they are exact only where the BLAS
+library gives a block the same bits as one call on the whole matrix. Each
+run self-tests this on its own data and records the verdict in
+`memory.paths`; it never falls back to the whole matrix. What that means for
+the `axis_*` columns is stated under the reproducibility guarantee in
+[Installation](#installation).
 
 What remains is the analysed matrix itself, the largest chromosome (about
 three times over during its scan), an `n_cpg × K` loading matrix for the
@@ -472,8 +504,27 @@ options bring a run close to it:
 `--threads auto` and `--workers auto` choose from the CPUs the run may use
 (`SLURM_CPUS_PER_TASK` inside a Slurm job) and, for workers, from a memory
 budget (min(48 GiB, 90 % of the job's cgroup limit, 75 % of RAM) minus
-6 GiB) and a measured estimate of a worker's peak. Every choice is
+6 GiB) and an estimate of a worker's peak. Every choice is
 recorded in the manifest's `execution.resolved`.
+
+*`--workers N` or `--workers auto`?* `--workers N` starts exactly N workers
+(at most B) and applies no memory budget: you size it. `--workers auto`
+divides the budget above by an estimate of one worker's peak, made from the
+input's shape before the run starts; the estimate is a model, not a
+measurement of this run, and the 48 GiB ceiling is fixed (2.3.2 has no
+option to change it). With either choice no memory check runs
+once the run has started: nothing stops a run that grows beyond the job's
+memory, and Slurm then kills it (EIGER reports a worker that died, and
+suggests fewer workers). On a cluster:
+* prefer an explicit `--workers N`, sized from a measured run of one large
+  chromosome with the same `--threads` and `--workers` (read `memory` and
+  `execution.resolved` in its `run_manifest.json`);
+* request memory for the anonymous peak of the whole process tree (the main
+  process plus N workers) **plus** the size of the memory-mapped `.npy`
+  input, whose file pages Slurm charges to the job;
+* `--workers auto` inside a job reads the job's cgroup limit, not the
+  node's memory, so it never plans for more than the job asked for, but it
+  plans from the estimate, not from a measurement.
 
 With `--fast-paths auto` (the default), a run that cannot use a compiled
 kernel (numba not installed, or a failed self-test) runs the numpy code,
@@ -509,9 +560,13 @@ The genome win figure depends on how many workers start: each holds about
 4.3 GB, and 6.4 GB was measured when 2 of the 4 started. Mode adj is held at
 about the time of numpy's serial shuffle, so threads and workers help it
 little. Workers and the pipeline cost memory: on small inputs 2.3.1 can use
-more than 2.3.0. To size a job, measure one chromosome with the intended
-`--threads` and `--workers`, and read `memory` and `execution.resolved` in
-its `run_manifest.json`.
+more than 2.3.0. 2.3.2 makes no speed change, so these figures still
+describe it; its one memory change is that mode win no longer copies a
+float32-stored chromosome's rows twice in the observed scan (main-process
+peak 13,260.6 → 6,966.7 MiB, −6.60 GB, at CPGEA chr1 × 374 samples, float32,
+2 workers; the inputs above are float64 and are not affected). To size a
+job, measure one chromosome with the intended `--threads` and `--workers`,
+and read `memory` and `execution.resolved` in its `run_manifest.json`.
 
 ## Running on a cluster
 
@@ -532,6 +587,11 @@ It follows three rules:
 * **Node-local scratch** for the input (never memory-map over a network
   filesystem), the outputs, `--temp-dir`, and the numba and EIGER caches: a
   cache on a shared filesystem can serve a kernel compiled for another CPU.
+  If the node's scratch (`$TMPDIR`) is RAM-backed (`tmpfs`; check with
+  `df -T "$TMPDIR"`), the copied input and any `--temp-dir` copy are memory
+  the job holds and cannot reclaim. The request above still covers them
+  (anonymous peak + input size), but leave no margin to reclaim, and add the
+  size of a `--temp-dir` copy if the run makes one.
 
 ```bash
 #!/usr/bin/env bash
@@ -547,6 +607,10 @@ set -euo pipefail
 
 IN=EDIT/converted      # from eiger2 convert: betas.npy, betas.samples.tsv, betas.locations.tsv
 OUT=EDIT/results       # on the shared filesystem; must not exist yet
+
+# The environment with EIGER installed, with the [legacy] extra (selftest
+# --require below needs it); or: module load ...; conda activate EDIT
+source EDIT/eiger-env/bin/activate
 
 export NUMBA_NUM_THREADS="$SLURM_CPUS_PER_TASK"
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
@@ -567,7 +631,12 @@ eiger2 call --betas "$LOCAL/in/betas.npy" --samples "$LOCAL/in/betas.samples.tsv
 
 `eiger2 selftest --require` stops the job before the long run if a compiled
 kernel does not reproduce the numpy code on this CPU, and
-`--fast-paths require` makes the run stop rather than fall back. For a
+`--fast-paths require` makes the run stop rather than fall back.
+`selftest --require` passes only with the `[legacy]` extra installed
+([Installation](#installation)); in a `[fast]`-only environment drop that
+line and rely on `--fast-paths require`, which checks the kernels the run
+uses. Without the `source` line the job runs `eiger2` only if it was
+submitted from an activated environment (Slurm's default `--export=ALL`). For a
 timing, request the node exclusively (`#SBATCH --exclusive`). Without
 workers (`--workers 1 --threads auto`), the run uses all the job's CPUs as
 threads and holds less memory, but is slower in mode win.
@@ -786,13 +855,26 @@ v2.2.0 also contains mode `win`, which that paper does not use.
 `--legacy` is supported permanently. It stays an alias of `--mode adj`,
 prints no deprecation note, and will not be removed or renamed.
 
-It gives the same regions as v2.2.0. In the same environment,
-`regions.csv`, `discoveries.csv` and `permutations.csv` of `--legacy`,
-`--mode adj`, `--legacy --no-impute`, `--legacy --cov-threshold 0.02` and
-`--legacy --mask-mode mask-fixed` are byte-identical to the output of v2.2.0.
+It gives the same regions as v2.2.0. In the same environment, on macOS arm64
+and on Linux x86-64, the output of `--legacy`, `--mode adj`,
+`--legacy --no-impute`, `--legacy --cov-threshold 0.02` and
+`--legacy --mask-mode mask-fixed` matches v2.2.0 as follows:
+- **exact:** every byte of `regions.csv` and `discoveries.csv` outside the
+  `axis_*` columns, and `permutations.csv` in full;
+- **within a bound:** the descriptive `axis_*` columns are within
+  1e-12 × max|loading| of v2.2.0's, except a rare whole kept/deflated
+  verdict flip near the cutoff, possible when there is a single candidate
+  axis (k = 1). Every tested real cohort run (k ≥ 6) was unchanged. This is
+  the axis exception of the reproducibility guarantee
+  ([Installation](#installation)); `--axis-annotations off` skips the axis
+  step.
+
 A test (`tests/test_legacy_lock.py`) compares them with a frozen set of
-v2.2.0 outputs, with the numpy code, the compiled kernels, threads and
-worker processes. The frozen files are never regenerated. The 2.2 release
+v2.2.0 outputs made on the same platform, with the numpy code, the compiled
+kernels, threads and worker processes: byte for byte on macOS arm64; on
+Linux x86-64, `axis_*` columns and the manifest's axis block within the
+bound above and every other byte exactly. The frozen files are never
+regenerated. The 2.2 release
 changed what `--legacy` computes compared with earlier releases
 ([Migrating](#migrating-from-earlier-versions)); to reproduce the output of a
 release before 2.2, install that release.

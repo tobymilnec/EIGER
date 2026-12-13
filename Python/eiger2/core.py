@@ -82,17 +82,36 @@ LOADING_SELFTEST_BLOCKS = 4
 #: that pass it have matched the whole call in every case tested; on Linux
 #: x86-64 (OpenBLAS) some differ in the last bits.
 LOADING_BLOCKED_BOUND = 1e-12
-LOADING_BLOCKED_NOTE = (
-    "blocked loadings were self-tested against one call on a {window}-row "
-    "window of informative rows only (see self_test); identity to one call "
-    "on the whole matrix (v2.2.0's axis loadings) "
-    "is not verified on this machine. Tested on macOS arm64 (Accelerate): "
-    "identical. Elsewhere the axis_* columns and the manifest's axis block may "
-    "differ from v2.2.0 in the last bits: max |difference| <= 1e-12 x max "
-    "|loading| in every tested case, with the same kept/deflated verdicts; a "
-    "candidate axis whose loading_concentration is within rounding of the "
-    "cutoff could change verdict"
+#: The guarantee against v2.2.0 that every blocked-loadings note ends with
+#: (author decision 2026-12-13, A1/Q1; the same on every platform).
+LOADING_BLOCKED_GUARANTEE = (
+    "Against v2.2.0 (--legacy, --mode adj): every byte outside the axis_* "
+    "columns is identical; the axis_* columns and the manifest's axis block are "
+    "within 1e-12 x max |loading| of v2.2.0's, except a rare whole kept/deflated "
+    "verdict flip near the cutoff, possible with a single candidate axis (k = 1)"
 )
+#: The manifest note of blocked loadings, by self-test verdict (P1 M7e, M6 fix
+#: nit N1: a failed self-test no longer records "macOS ... identical").
+LOADING_BLOCKED_NOTE = {
+    "passed": (
+        "blocked loadings matched one call on a {window}-row self-test window of "
+        "informative rows; identity to one call on the whole matrix (v2.2.0's "
+        "axis loadings) is not verified on this machine. On macOS arm64 "
+        "(Accelerate), blocks that pass the self-test have matched the whole "
+        "call in every case tested. " + LOADING_BLOCKED_GUARANTEE
+    ),
+    "failed": (
+        "blocked loadings differ from one call on a {window}-row self-test window "
+        "of informative rows (see reason), so the axis loadings can differ from "
+        "v2.2.0's in the last bits on this machine; identity to one call on the "
+        "whole matrix is not verified. " + LOADING_BLOCKED_GUARANTEE
+    ),
+    "inconclusive": (
+        "the {window}-row self-test of blocked loadings could not run (see "
+        "reason); identity to one call on the whole matrix (v2.2.0's axis "
+        "loadings) is not verified on this machine. " + LOADING_BLOCKED_GUARANTEE
+    ),
+}
 
 
 @dataclass(frozen=True)
@@ -439,7 +458,7 @@ class CentredRows:
                        "self_test_window_rows": test_rows,
                        "verified_identical_to_one_call": False,
                        "blocked_relative_bound": LOADING_BLOCKED_BOUND,
-                       "note": LOADING_BLOCKED_NOTE.format(window=test_rows)}
+                       "note": LOADING_BLOCKED_NOTE[verdict].format(window=test_rows)}
         if reason:
             self.report["reason"] = reason + "; blocked loadings kept (memory)"
         return out

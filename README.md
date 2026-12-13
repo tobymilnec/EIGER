@@ -17,9 +17,9 @@ sample axis from local ones. They do not establish biological origin.
 EIGER needs Python 3.11 or later. It depends on numpy, pandas and scipy.
 
 ```sh
-pip install eiger-2.3.1-py3-none-any.whl          # a built wheel
+pip install eiger-2.3.2-py3-none-any.whl          # a built wheel
 pip install .                                        # or from a source checkout
-pip install "./eiger-2.3.1-py3-none-any.whl[legacy]" # adds --mode adj
+pip install "./eiger-2.3.2-py3-none-any.whl[legacy]" # adds --mode adj
 ```
 
 The `legacy` extra adds numba and scikit-learn. Only `--mode adj` (alias
@@ -125,8 +125,8 @@ takes about 5 seconds. For scale, 400,000 CpGs × 100 samples took about
 (float64, chromosome mode). A whole-genome cohort of several million CpGs and
 hundreds of samples takes hours. Since 2.3.0 a run no longer holds a second
 copy of the matrix: permutations are made one chromosome at a time and the
-axis annotations work in row blocks (results identical to v2.2.0; on Linux the
-descriptive axis columns can differ in the last bits, see Reproducibility). On a
+axis annotations work in row blocks (results identical to v2.2.0 except the
+descriptive axis columns, which stay within a bound, see Reproducibility). On a
 synthetic chr1-sized input (2.3 million CpGs × 100 samples, `.npy`), peak
 physical memory fell from 7.2 to 2.1 GB (mode adj) and from 5.4 to 2.2 GB
 (mode win). `--storage-dtype float32` halves the analysed matrix. Progress, with an estimated time remaining, is printed to
@@ -142,19 +142,24 @@ example.
 
 ## Reproducibility
 
-EIGER 2.3.1 gives the same results as 2.2.0 and 2.3.0: its primary outputs
-are byte-identical to v2.2.0 run in the same environment (numpy feature
-release, numba, pandas, BLAS library and BLAS thread setting) on the same
-platform, as `tools/compare_runs.py` defines identity, with any
-`--fast-paths`, `--threads` and `--workers` setting. One exception: where the
-axis loadings' row blocks are not bit-identical to one whole call (on Linux
-x86-64 with OpenBLAS; on macOS arm64 only when the blocks' self-test fails,
-seen with a single candidate axis), the descriptive `axis_*` columns and the
-manifest's axis block can differ from v2.2.0 in the last bits (measured at most 2.8e-16 of
-the largest loading, no axis verdict changed); regions, q-values and
-`permutations.csv` are unaffected, and the manifest's
-`memory.paths.axis_loadings` says whether a run's loadings are verified
-identical. `--legacy`, the original
+EIGER 2.3.2 gives the same results as 2.2.0, 2.3.0 and 2.3.1: its primary
+outputs match v2.2.0 run in the same environment (numpy feature release,
+numba, pandas, BLAS library and BLAS thread setting) on the same platform, as
+`tools/compare_runs.py` defines identity, with any `--fast-paths` setting and
+any `--threads` and `--workers` count (by design: no floating-point sum is
+split between threads or workers; tested at 1, 2, 4 and 16 threads and 1, 2,
+3, 4 and 8 workers). On macOS arm64 and Linux x86-64 alike, every byte of
+`regions.csv` and `discoveries.csv` outside the `axis_*` columns, and
+`permutations.csv` in full, is identical to v2.2.0. The descriptive `axis_*`
+columns are within 1e-12 × max|loading| of v2.2.0's, except a rare whole
+kept/deflated verdict flip near the cutoff, possible when there is a single
+candidate axis (k = 1); every tested real cohort run (k ≥ 6) was unchanged.
+(The axis loadings are computed in row blocks, which a BLAS library can give
+other last bits than one whole call; they reach the CSV files only through
+each axis's kept/deflated verdict, so the axis columns are either unchanged
+or change by a whole verdict.) The manifest's
+`memory.paths.axis_loadings` records how a run's loadings were computed.
+`--legacy`, the original
 EIGER caller, is supported permanently and locked to v2.2.0's output (see
 the user guide). numpy does not guarantee its random
 streams across feature releases, so every run records
