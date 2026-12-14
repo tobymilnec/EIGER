@@ -84,6 +84,7 @@ class CodedMatrix:
         self.ndim = 2
         self.dtype = codes.dtype
         self._checked = False
+        self._checked_k = None
 
     def check_codes(self) -> None:
         """Every code must be below ``k`` or equal to 255. v2 would decode
@@ -104,13 +105,14 @@ class CodedMatrix:
                 f"and {NAN_CODE} for missing)"
             )
         self._checked = True
+        self._checked_k = self.k
 
     def take_rows(self, index: np.ndarray) -> CodedMatrix:
         out = CodedMatrix.__new__(CodedMatrix)
         out.codes = np.ascontiguousarray(self.codes[index])
         out.lut, out.k = self.lut, self.k
         out.shape, out.ndim, out.dtype = tuple(out.codes.shape), 2, self.dtype
-        out._checked = self._checked
+        out._checked, out._checked_k = self._checked, self._checked_k
         return out
 
 

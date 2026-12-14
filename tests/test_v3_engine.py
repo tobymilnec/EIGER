@@ -35,6 +35,7 @@ pytest.importorskip("numba")
 from eiger2 import cli  # noqa: E402
 from eiger2.convert import ConvertError, build_codes  # noqa: E402
 from eiger2.coordination import (  # noqa: E402
+    CandidateThresholdError,
     RegionFdrConfig,
     ScanGeometry,
     call_coordinated_regions,
@@ -950,3 +951,195 @@ def test_a_failed_worker_scan_stops_the_run(monkeypatch, fault):
     monkeypatch.setenv("_EIGER2_V3_WORKER_FAULT", fault)
     with pytest.raises(PermutationScanError):
         run_v3(betas, locations, RegionFdrConfig(fdr_replicates=4), workers=2)
+
+
+# --------------------------------------------------------------------------
+# findings of the independent review of 31b076d
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("value", [1 + 1e-8, -1e-8, np.inf, -np.inf])
+def test_range_is_judged_before_rounding_whatever_the_row_order(tmp_path, value):
+    """A float64 value just outside [0, 1] rounds into it at float32; the
+    check must see it first, in sorted and unsorted input, in memory and in
+    a memory-mapped file."""
+
+    betas, locations = dataset()
+    bad = betas.copy()
+    bad[5, 3] = value
+    order = np.random.default_rng(3).permutation(len(bad))
+    np.save(tmp_path / "bad.npy", bad)
+    mapped = np.load(tmp_path / "bad.npy", mmap_mode="r")
+    for matrix, where in ((bad, locations),
+                          (bad[order], locations.iloc[order]),
+                          (mapped, locations)):
+        with pytest.raises(ValueError, match="proportions"):
+            run_v3(matrix, where, RegionFdrConfig(discovery_only=True))
+
+
+def test_float64_input_is_stored_as_float32_unless_it_is_a_mapped_file(tmp_path):
+    betas, locations = dataset()
+    config = RegionFdrConfig(fdr_replicates=3)
+    order = np.random.default_rng(4).permutation(len(betas))
+    np.save(tmp_path / "betas.npy", betas)
+    mapped = np.load(tmp_path / "betas.npy", mmap_mode="r")
+    in_memory = run_v3(betas, locations, config)
+    shuffled = run_v3(betas[order], locations.iloc[order], config)
+    from_file = run_v3(mapped, locations, config)
+    assert in_memory.manifest["input"]["stored_as"] == "float32"
+    assert shuffled.manifest["input"]["stored_as"] == "float32"
+    assert from_file.manifest["input"]["stored_as"] == "float64"   # not copied
+    assert same_run(in_memory, from_file)
+    assert in_memory.null_scores[0].tobytes() == shuffled.null_scores[0].tobytes()
+    assert in_memory.permutations.equals(shuffled.permutations)
+
+
+def test_float32_values_need_float32_storage_on_the_python_path():
+    betas, locations = dataset()
+    with pytest.raises(v3engine.EngineError, match="float32 storage"):
+        run_v3(betas.astype(np.float32), locations, RegionFdrConfig(),
+               engine=EngineConfig(storage="float64"))
+
+
+def test_selftest_does_not_compare_the_sign_of_a_nan(monkeypatch):
+    """0/0 is -NaN on x86-64 and +NaN on arm64; either is 'no value'."""
+
+    from eiger2 import core
+
+    original = core._pair_statistic_numpy
+
+    def negative_nans(*args, **kwargs):
+        out = np.array(original(*args, **kwargs), dtype=np.float64)
+        out[np.isnan(out)] = np.copysign(np.nan, -1.0)
+        return out
+
+    monkeypatch.setattr(core, "_pair_statistic_numpy", negative_nans)
+    report = v3engine._selftest(None)
+    assert report["status"] == "passed", report
+
+
+def test_selftest_still_fails_on_a_wrong_value(monkeypatch):
+    from eiger2 import core
+
+    original = core._pair_statistic_numpy
+
+    def one_ulp_off(*args, **kwargs):
+        out = np.array(original(*args, **kwargs), dtype=np.float64)
+        finite = np.flatnonzero(np.isfinite(out) & (out != 0))
+        out[finite[0]] = np.nextafter(out[finite[0]], np.inf)
+        return out
+
+    monkeypatch.setattr(core, "_pair_statistic_numpy", one_ulp_off)
+    assert v3engine._selftest(None)["status"] == "failed"
+
+
+def test_memory_cap_stops_a_discovery_only_run_before_it_scans(monkeypatch):
+    betas, locations = dataset()
+    scans = []
+    monkeypatch.setattr(v3engine.Scanner, "scan",
+                        lambda self, b, **kw: scans.append(b))
+    with pytest.raises(v3engine.EngineError, match="observed scan needs"):
+        run_v3(betas, locations, RegionFdrConfig(discovery_only=True),
+               engine=EngineConfig(memory_cap_gib=0.001))
+    assert scans == []
+
+
+def test_scan_buffers_are_not_counted_twice_in_the_memory_plan(monkeypatch):
+    """The observed scan's buffers are released before the plan reads the
+    parent's footprint, in process and with workers."""
+
+    betas, locations = dataset()
+    held = []
+    plan = v3engine._memory_plan
+
+    def spy(scanner, *args, **kwargs):
+        held.append((scanner._buffer is None, dict(scanner._scratch),
+                     scanner._perm_stat is None))
+        return plan(scanner, *args, **kwargs)
+
+    monkeypatch.setattr(v3engine, "_memory_plan", spy)
+    run = run_v3(betas, locations, RegionFdrConfig(fdr_replicates=3))
+    assert held == [(True, {}, True)]
+    resolved = run.manifest["execution"]["resolved"]
+    assert resolved["memory_cap_source"] and "observed_scan_estimate_gib" in resolved
+    assert "dir" in resolved["numba_cache"]
+
+
+def test_an_earlier_code_check_is_not_trusted_for_writable_codes():
+    betas, locations = dataset()
+    lut = np.full(256, np.nan)
+    lut[:3] = [0.0, 0.5, 1.0]
+    codes = np.random.default_rng(0).integers(0, 3, betas.shape).astype(np.uint8)
+    coded = CodedMatrix(codes, lut)
+    config = RegionFdrConfig(discovery_only=True)
+    try:
+        run_v3(coded, locations, config)
+    except CandidateThresholdError:
+        pass                                    # random codes: no threshold
+    codes[10, 2] = 9                            # changed after the first check
+    with pytest.raises(ConvertError, match="does not define"):
+        run_v3(coded, locations, config)
+
+
+def test_a_second_concurrent_engine_run_is_refused():
+    betas, locations = dataset()
+    assert v3engine._RUN_LOCK.acquire(blocking=False)
+    try:
+        with pytest.raises(v3engine.EngineError, match="at once"):
+            run_v3(betas, locations, RegionFdrConfig(discovery_only=True))
+    finally:
+        v3engine._RUN_LOCK.release()
+    run_v3(betas, locations, RegionFdrConfig(discovery_only=True))
+
+
+def test_auto_threads_share_the_cores_among_the_workers_there_are():
+    import numba
+
+    pool = int(numba.config.NUMBA_NUM_THREADS)
+    before = numba.get_num_threads()
+    try:
+        record: dict = {}
+        auto = ExecutionConfig(threads="auto", workers="auto")
+        # memory left 2 workers on 8 cores: not 1 thread each
+        got = v3engine._permutation_threads(auto, 2, 8, 1, record)
+        assert got == min(4, pool) and record["threads"] == got
+        assert numba.get_num_threads() == got
+        # as many workers as cores: unchanged, nothing recorded
+        record = {}
+        assert v3engine._permutation_threads(auto, 8, 8, 1, record) == 1
+        assert record == {}
+        # an explicit thread count is kept
+        explicit = ExecutionConfig(threads=1, workers=2)
+        assert v3engine._permutation_threads(explicit, 2, 8, 1, {}) == 1
+    finally:
+        numba.set_num_threads(before)
+
+
+def test_infeasible_fixed_lags_are_named_in_the_error():
+    betas, locations = dataset()
+    with pytest.raises(CandidateThresholdError, match=r"fixed lags \(50,000"):
+        run_v3(betas, locations, RegionFdrConfig(discovery_only=True),
+               engine=EngineConfig(lag_scheme="fixed_rows", lag_rows=(50_000,)))
+
+
+def test_fixed_lags_record_the_profile_fields_they_replace():
+    betas, locations = dataset()
+    fixed = run_v3(betas, locations, RegionFdrConfig(discovery_only=True),
+                   engine=EngineConfig(lag_scheme="fixed_rows",
+                                       lag_rows=(300, 500)))
+    drawn = run_v3(betas, locations, RegionFdrConfig(discovery_only=True))
+    assert fixed.manifest["engine"]["profile_fields_not_used"] == [
+        "null_replicates", "null_min_lag"]
+    assert drawn.manifest["engine"]["profile_fields_not_used"] == []
+
+
+@pytest.mark.parametrize("extra", [["--null-min-lag", "500"],
+                                   ["--null-replicates", "4"]])
+def test_cli_refuses_lag_options_the_fixed_lags_would_ignore(tmp_path, extra):
+    betas, locations = dataset()
+    inputs = _write_inputs(tmp_path, betas, locations)
+    with pytest.raises(SystemExit) as error:
+        cli.main(["call", *inputs, "--out", str(tmp_path / "o"), "--quiet",
+                  "--engine", "v3", "--engine-lag-rows", "300,500", *extra])
+    assert "cannot be combined with --engine-lag-rows" in str(error.value)
+    assert not (tmp_path / "o" / "regions.csv").exists()

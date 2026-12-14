@@ -708,6 +708,14 @@ def _engine_from_args(args: argparse.Namespace):
             raise SystemExit("[eiger2] error: --engine-lag-rows takes "
                              "comma-separated whole numbers of CpG rows, such "
                              "as 1000,2000,4000") from None
+        ignored = [flag for flag, name in (("--null-replicates", "null_replicates"),
+                                           ("--null-min-lag", "null_min_lag"))
+                   if getattr(args, name, None) is not None]
+        if ignored:
+            raise SystemExit(
+                f"[eiger2] error: {' and '.join(ignored)} cannot be combined "
+                "with --engine-lag-rows: the fixed lags replace the drawn "
+                "ones, so the option would have no effect")
         settings.update(lag_scheme="fixed_rows", lag_rows=lags)
     if getattr(args, "engine_chrom_padding", None) is not None:
         settings["chrom_padding"] = args.engine_chrom_padding

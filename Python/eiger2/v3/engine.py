@@ -45,11 +45,13 @@ from __future__ import annotations
 
 import contextlib
 import math
+import mmap
 import os
 import pickle
 import shutil
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -90,7 +92,11 @@ from ..core import (
     segment,
 )
 from ..execution import ExecutionConfig
-from ..fastpath import pairwise_plan
+from ..fastpath import (
+    _numba_cache_location,
+    _same,
+    pairwise_plan,
+)
 from ..runinfo import MemoryMonitor, execution_block, reproducibility_block
 from . import rng as stream
 from .config import EngineConfig
@@ -123,6 +129,10 @@ def _kernels():
 
     module = _STATE.get("kernels")
     if module is None:
+        # Before numba is imported: a writable home for cache=True (an
+        # unwritable install would otherwise fail, or compile in every
+        # worker process).
+        _STATE["numba_cache"] = _numba_cache_location()
         try:
             import numba
         except ImportError:
@@ -233,7 +243,10 @@ def _selftest(matrices) -> dict:
                     reference = _pair_statistic_numpy(
                         residuals[:-1], residuals[1:],
                         "correlation" if correlation else "covariance", 5)
-                if out.tobytes() != reference.tobytes():
+                # Bit for bit on every value that is not NaN, and the same
+                # NaN pattern: a NaN's sign and payload differ between
+                # platforms (0/0 is -NaN on x86-64) and carry no meaning.
+                if not _same(out, reference)[0]:
                     return {**report, "status": "failed",
                             "reason": f"the {name} pair statistic differs from "
                                       f"the numpy reference at n = {n}"}
@@ -267,6 +280,27 @@ def _require_selftest() -> dict:
 # --------------------------------------------------------------------------
 # threads
 # --------------------------------------------------------------------------
+
+
+#: numba's workqueue threading layer (the only one on macOS without TBB or
+#: OpenMP) aborts the process when two Python threads launch parallel kernels
+#: at once, and the thread count is process-wide; so one engine run at a time
+#: per process, and a second concurrent caller gets an error (as v2's
+#: ``fastpath.threaded_kernel_section`` does for its kernels).
+_RUN_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _one_run():
+    if not _RUN_LOCK.acquire(blocking=False):
+        raise EngineError(
+            "two Python threads called the v3 engine at once; its compiled "
+            "kernels do not allow this. Run concurrent calls in separate "
+            "processes.")
+    try:
+        yield
+    finally:
+        _RUN_LOCK.release()
 
 
 @contextlib.contextmanager
@@ -320,6 +354,52 @@ class Prepared:
         self.buffer_dtype = np.dtype(np.uint8) if self.coded else self.storage
 
 
+def _check_range(low: float, high: float) -> None:
+    """v2's range rule, over every value that is not NaN."""
+
+    if low < -1e-9 or high > 1 + 1e-9:
+        raise ValueError(
+            "betas must be methylation proportions in [0, 1]; values range "
+            f"from {low:.3f} to {high:.3f} (divide percentages by 100)"
+        )
+
+
+def _is_memory_map(array) -> bool:
+    """Whether ``array``'s data is a memory-mapped file."""
+
+    seen = 0
+    while array is not None and seen < 16:
+        if isinstance(array, (np.memmap, mmap.mmap)):
+            return True
+        array = getattr(array, "base", None)
+        seen += 1
+    return False
+
+
+def _narrowed(matrix: np.ndarray, permutation, storage: np.dtype,
+              step: int) -> tuple[np.ndarray, float, float]:
+    """``matrix`` (rows in ``permutation`` order when given) as a new array
+    in ``storage``, with the smallest and largest value that is not NaN
+    **before** the rounding (``inf, -inf`` when there is none; infinities
+    count). Works a block of rows at a time."""
+
+    n_rows = matrix.shape[0]
+    out = np.empty(matrix.shape, dtype=storage)
+    low, high = math.inf, -math.inf
+    for start in range(0, n_rows, max(1, int(step))):
+        stop = min(start + max(1, int(step)), n_rows)
+        block = (matrix[start:stop] if permutation is None
+                 else matrix[permutation[start:stop]])
+        if block.size:
+            with np.errstate(invalid="ignore"):
+                least = float(np.fmin.reduce(block, axis=None))
+                most = float(np.fmax.reduce(block, axis=None))
+            if least == least:                  # not an all-NaN block
+                low, high = min(low, least), max(high, most)
+        np.copyto(out[start:stop], block, casting="same_kind")
+    return out, low, high
+
+
 def _prepare(betas, locations, config: RegionFdrConfig, engine: EngineConfig,
              chunk: int, say) -> tuple[Prepared, np.ndarray, dict, Any]:
     """The engine's ``coordination._prepare``: sort, check, count, filter.
@@ -338,9 +418,14 @@ def _prepare(betas, locations, config: RegionFdrConfig, engine: EngineConfig,
         # The table and the codes are checked again here: the object may
         # have been built, or changed, outside the loader.
         coded_matrix = CodedMatrix(betas.codes, betas.lut)
-        if not getattr(betas, "_checked", False):
+        # An earlier check counts only for the same table size and for
+        # codes nobody can have written to since.
+        if not (getattr(betas, "_checked", False)
+                and getattr(betas, "_checked_k", None) == coded_matrix.k
+                and not coded_matrix.codes.flags.writeable):
             coded_matrix.check_codes()
-            betas._checked = True
+            if not coded_matrix.codes.flags.writeable:
+                betas._checked, betas._checked_k = True, coded_matrix.k
         matrix = np.asarray(coded_matrix.codes)
         if coded_matrix.lut.dtype == np.float32 and engine.storage != "float32":
             raise EngineError("the lookup table holds float32 values; they "
@@ -356,6 +441,11 @@ def _prepare(betas, locations, config: RegionFdrConfig, engine: EngineConfig,
             raise ValueError("betas must be numeric")
         if matrix.dtype not in (np.float32, np.float64):
             matrix = matrix.astype(storage)
+        if matrix.dtype == np.float32 and engine.storage != "float32":
+            # v2's rule, as the loader applies it to a file.
+            raise EngineError("betas holds float32 values; they need float32 "
+                              "storage (analysing them as float64 would not "
+                              "match a run on the original values)")
         lut = np.zeros(256, dtype=np.float64)
     if matrix.ndim != 2:
         raise ValueError("betas must be a two-dimensional CpG-by-sample matrix")
@@ -367,12 +457,21 @@ def _prepare(betas, locations, config: RegionFdrConfig, engine: EngineConfig,
     permutation, chromosome_order = chromosome_sort_permutation(frame)
     in_order = bool(np.array_equal(permutation, np.arange(n_cpg)))
     frame = frame.iloc[permutation].reset_index(drop=True)
-    if not in_order:
-        matrix = np.ascontiguousarray(
-            matrix[permutation], dtype=matrix.dtype if coded else storage)
+    narrow = not coded and matrix.dtype != storage   # float64 at float32
+    if narrow and (not in_order or not _is_memory_map(betas)):
+        # Stored at the storage precision. The range is checked on the
+        # values as given, before they are rounded: a value just outside
+        # [0, 1] must not round into it (and the answer must not depend on
+        # the order of the input rows).
+        matrix, low, high = _narrowed(
+            matrix, None if in_order else permutation, storage, chunk)
+        _check_range(low, high)
+    elif not in_order:
+        matrix = np.ascontiguousarray(matrix[permutation])
     elif not matrix.flags.c_contiguous:
         matrix = np.ascontiguousarray(matrix)
-    # Values are rounded to the storage precision when they are read.
+    # A float64 memory map in canonical order stays where it is; its values
+    # are rounded to the storage precision when they are read.
     round32 = (not coded and matrix.dtype == np.float64
                and storage == np.float32)
 
@@ -387,12 +486,7 @@ def _prepare(betas, locations, config: RegionFdrConfig, engine: EngineConfig,
     k.row_moments(matrix, lut, round32, n_obs, mean, s1, var, *plan, chunk,
                   lows, highs)
     # Over every value that is not NaN (an all-NaN matrix leaves inf, -inf).
-    low, high = float(lows.min()), float(highs.max())
-    if low < -1e-9 or high > 1 + 1e-9:
-        raise ValueError(
-            "betas must be methylation proportions in [0, 1]; values range "
-            f"from {low:.3f} to {high:.3f} (divide percentages by 100)"
-        )
+    _check_range(float(lows.min()), float(highs.max()))
     keep = np.ones(n_cpg, dtype=bool)
     if config.min_sample_fraction > 0:
         keep = n_obs >= math.ceil(config.min_sample_fraction * n_samples)
@@ -510,9 +604,26 @@ class Scanner:
             "null_values": int(2 * largest * 8),
             "edge_statistic": int(self.n_edges * 8),
             "top_k": int(spare_capacity(k) * 8),
-            "edge_masks": int(self.n_edges),
+            "edge_masks": int(2 * self.n_edges),     # eligible, long_run
             "process_overhead": int(PROCESS_OVERHEAD_BYTES),
         }
+
+    def observed_scan_bytes(self) -> int:
+        """What the observed scan adds to the process: every part but the
+        row buffer, which it needs only to round float64 rows."""
+
+        parts = self.estimate_bytes()
+        total = sum(parts.values()) - parts["process_overhead"]
+        if self.p.source.dtype == self.p.buffer_dtype:
+            total -= parts["row_buffer"]
+        return int(total)
+
+    def release(self) -> None:
+        """Drop the scan buffers (they are allocated again when needed)."""
+
+        self._buffer = None
+        self._scratch = {}
+        self._perm_stat = None
 
     # -- rows ----------------------------------------------------------------
 
@@ -574,6 +685,16 @@ class Scanner:
         return cfg, _draw_lags(feasible, self.feasibility, cfg), feasible
 
     def _infeasible(self, cfg) -> str:
+        if self.engine.lag_scheme == "fixed_rows":
+            lags = ", ".join(f"{int(v):,}" for v in self.engine.lag_rows)
+            longest = max((e - s for _n, s, e in self.p.blocks), default=0)
+            return ("the distant-lag candidate threshold cannot be computed: "
+                    f"none of the fixed lags ({lags} CpG rows) gives an "
+                    f"admissible null position with a finite value (window "
+                    f"{self.window}; a lag L needs a chromosome of at least "
+                    f"{self.span - 1} x L + 2 retained CpGs; the longest has "
+                    f"{longest:,}). Use smaller lags or supply more CpGs per "
+                    "chromosome.")
         if self.p.frame is None:        # a worker process holds no frame
             return ("the distant-lag candidate threshold cannot be computed: "
                     "no admissible null position has a finite value in this "
@@ -709,22 +830,10 @@ class Scanner:
 # --------------------------------------------------------------------------
 
 
-def _memory_plan(scanner: Scanner, engine: EngineConfig, workers: int,
-                 requested, cores: int, threads: int, b_total: int,
-                 record: dict) -> int:
-    """The worker count the memory cap allows, or :class:`EngineError`.
+def _memory_cap(engine: EngineConfig) -> tuple[int, str]:
+    """The cap in bytes and which limit sets it."""
 
-    The cap is ``EngineConfig.memory_cap_gib`` (default 48, the protocol's
-    cap), lowered to 0.9 x the cgroup memory limit and 0.75 x physical
-    memory. It applies to every worker count: an explicit ``workers`` that
-    does not fit is refused, ``"auto"`` is lowered to what fits.
-    """
-
-    from ..parallel import (
-        _cgroup_memory_limit,
-        _current_footprint,
-        _physical_memory,
-    )
+    from ..parallel import _cgroup_memory_limit, _physical_memory
 
     caps = {"memory_cap_gib": int(engine.memory_cap_gib * GIB)}
     cgroup = _cgroup_memory_limit()
@@ -734,7 +843,47 @@ def _memory_plan(scanner: Scanner, engine: EngineConfig, workers: int,
     if physical:
         caps["physical_x0.75"] = int(0.75 * physical)
     source = min(caps, key=caps.get)
-    cap = caps[source]
+    return caps[source], source
+
+
+def _check_observed_scan_fits(scanner: Scanner, engine: EngineConfig,
+                              record: dict) -> None:
+    """Refuse, before any scan, a run whose observed scan alone is over the
+    cap (this is the only memory check a discovery-only run meets)."""
+
+    from ..parallel import _current_footprint
+
+    cap, source = _memory_cap(engine)
+    parent = _current_footprint()
+    needed = parent + scanner.observed_scan_bytes()
+    record.update({
+        "memory_cap_gib": round(cap / GIB, 3), "memory_cap_source": source,
+        "observed_scan_estimate_gib": round(needed / GIB, 3),
+    })
+    if needed > cap:
+        raise EngineError(
+            f"the observed scan needs about {needed / GIB:.1f} GiB of memory, "
+            f"above the cap of {cap / GIB:.1f} GiB ({source}); use uint8-coded "
+            "input or raise the memory cap"
+        )
+
+
+def _memory_plan(scanner: Scanner, engine: EngineConfig, workers: int,
+                 requested, cores: int, threads: int, b_total: int,
+                 record: dict) -> tuple[int, int]:
+    """The worker count the memory cap allows and the cap in bytes, or
+    :class:`EngineError`. The caller has released the scanner's buffers, so
+    the parent's footprint holds none of what the estimate counts.
+
+    The cap is ``EngineConfig.memory_cap_gib`` (default 48, the protocol's
+    cap), lowered to 0.9 x the cgroup memory limit and 0.75 x physical
+    memory. It applies to every worker count: an explicit ``workers`` that
+    does not fit is refused, ``"auto"`` is lowered to what fits.
+    """
+
+    from ..parallel import _current_footprint
+
+    cap, source = _memory_cap(engine)
     parts = scanner.estimate_bytes()
     per_scanner = int(sum(parts.values()))
     parent = _current_footprint()
@@ -763,7 +912,7 @@ def _memory_plan(scanner: Scanner, engine: EngineConfig, workers: int,
             f"process), above the cap of {cap / GIB:.1f} GiB ({source}); use "
             "fewer workers, uint8-coded input, or raise the memory cap"
         )
-    return workers
+    return workers, cap
 
 
 # --------------------------------------------------------------------------
@@ -983,6 +1132,31 @@ def _is_exactly(raw, array: np.ndarray) -> bool:
 # --------------------------------------------------------------------------
 
 
+def _permutation_threads(execution: ExecutionConfig, workers: int, cores: int,
+                         threads: int, record: dict) -> int:
+    """Threads per scanning process once the worker count is known.
+
+    An explicit ``threads`` is kept. ``"auto"`` was resolved before the
+    memory plan from the *requested* workers (1 per worker for
+    ``workers="auto"``); when memory or the permutation count leaves fewer
+    workers than that, the cores are shared among the workers there are."""
+
+    if execution.threads != "auto":
+        return threads
+    import numba
+
+    pool = int(numba.config.NUMBA_NUM_THREADS)
+    share = max(1, min(cores // max(1, workers), pool))
+    if share != threads:
+        record["threads"] = share
+        record["threads_reason"] = (
+            f"{cores} cores / {workers} workers"
+            + (f", numba thread pool {pool}" if share == pool
+               and cores // max(1, workers) > pool else ""))
+        numba.set_num_threads(share)
+    return share
+
+
 def _check_request(config: RegionFdrConfig, engine: EngineConfig,
                    execution: ExecutionConfig) -> None:
     profile = config.profile
@@ -1043,8 +1217,10 @@ def run(
     resolved: dict[str, Any] = {}
     paths: dict[str, Any] = {}
     threads = resolve_threads(execution, resolved)
-    kernel_report = _require_selftest()
-    with MemoryMonitor() as memory, _numba_threads(threads):
+    _kernels()        # sets numba's cache home before numba is imported
+    with _one_run(), MemoryMonitor() as memory, _numba_threads(threads):
+        kernel_report = _require_selftest()
+        resolved["numba_cache"] = dict(_STATE.get("numba_cache") or {})
         run_ = _run(betas, locations, sample_names=sample_names, config=config,
                     engine=engine, progress=progress, execution=execution,
                     coordinate_system=coordinate_system, threads=threads,
@@ -1086,6 +1262,7 @@ def _run(betas, locations, *, sample_names, config, engine, progress,
         raise ValueError("at least two CpGs are required after filtering")
     frame = prepared.frame
     scanner = Scanner(prepared, config, engine)
+    _check_observed_scan_fits(scanner, engine, resolved)
 
     say(f"observed scan: {n_cpg:,} CpGs x {n_samples} samples, profile "
         f"{profile.name}, engine {ENGINE_NAME}")
@@ -1138,10 +1315,15 @@ def _run(betas, locations, *, sample_names, config, engine, progress,
         resolved["workers_requested"] = requested
         workers = 1 if requested == "auto" else max(1, min(int(requested),
                                                            b_total))
-        workers = _memory_plan(scanner, engine, workers, requested, cores,
-                               threads, b_total, resolved)
+        # The observed scan's buffers are dropped first: worker processes
+        # hold their own, and a scan in this process allocates them again.
+        scanner.release()
+        workers, cap_bytes = _memory_plan(
+            scanner, engine, workers, requested, cores, threads, b_total,
+            resolved)
         resolved["workers"] = workers
-        cap_bytes = int(resolved["memory_cap_gib"] * GIB)
+        threads = _permutation_threads(execution, workers, cores, threads,
+                                       resolved)
         t1 = time.perf_counter()
         if workers > 1:
             resolved["permutation_runner"] = "workers"
@@ -1216,6 +1398,9 @@ def _run(betas, locations, *, sample_names, config, engine, progress,
                     "the permutations come from a different random stream.",
             "config": engine.to_dict(),
             "method_settings_are_v2": engine.is_v2_method(),
+            "profile_fields_not_used": (
+                ["null_replicates", "null_min_lag"]
+                if engine.lag_scheme == "fixed_rows" else []),
             "window_mean": "direct sum of the window's pair statistics",
             "lag_null_quantile": "exact top-K buffer, equal to np.quantile",
             "exact_skips": {
