@@ -20,6 +20,7 @@ What these tests hold the engine to:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import subprocess
 import sys
@@ -1072,10 +1073,8 @@ def test_an_earlier_code_check_is_not_trusted_for_writable_codes():
     codes = np.random.default_rng(0).integers(0, 3, betas.shape).astype(np.uint8)
     coded = CodedMatrix(codes, lut)
     config = RegionFdrConfig(discovery_only=True)
-    try:
+    with contextlib.suppress(CandidateThresholdError):   # random codes
         run_v3(coded, locations, config)
-    except CandidateThresholdError:
-        pass                                    # random codes: no threshold
     codes[10, 2] = 9                            # changed after the first check
     with pytest.raises(ConvertError, match="does not define"):
         run_v3(coded, locations, config)
