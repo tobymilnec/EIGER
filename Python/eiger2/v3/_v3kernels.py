@@ -92,11 +92,13 @@ def philox_table(counters, keys, out):
         out[r, 3] = d
 
 
-@nb.njit(nb.void(nb.int64[::1], nb.int64, nb.uint64, nb.uint64, nb.uint64,
-                 nb.uint64, nb.uint64), **_JIT)
-def shuffle_positions(positions, count, seed, b, row, key_lo, key_hi):
+@nb.njit(**_JIT)
+def _shuffle(positions, count, seed, b, row, key_lo, key_hi):
     """Fisher-Yates over ``positions[:count]``, in place, with the stream of
-    ``(seed, b)`` and ``(row, key)``; see :mod:`eiger2.v3.rng`."""
+    ``(seed, b)`` and ``(row, key)``; see :mod:`eiger2.v3.rng`. Compiled for
+    whatever one-dimensional array it is given: the swaps do not depend on
+    what is swapped, so shuffling a row's values gives the row that
+    shuffling its positions and reading the values through them would."""
 
     call = _ZERO
     have = 0
@@ -145,6 +147,15 @@ def shuffle_positions(positions, count, seed, b, row, key_lo, key_hi):
         positions[i] = positions[j]
         positions[j] = t
         i -= 1
+
+
+@nb.njit(nb.void(nb.int64[::1], nb.int64, nb.uint64, nb.uint64, nb.uint64,
+                 nb.uint64, nb.uint64), **_JIT)
+def shuffle_positions(positions, count, seed, b, row, key_lo, key_hi):
+    """:func:`_shuffle` of an array of positions (the stream's reference
+    form; tests compare it with the pure-Python stream)."""
+
+    _shuffle(positions, count, seed, b, row, key_lo, key_hi)
 
 
 # --------------------------------------------------------------------------
@@ -261,34 +272,38 @@ def row_moments(src, lut, round32, n_obs, mean, s1, var,
 def _fill_rows(src, g_lo, out, i_lo, i_hi, lut, mask_fixed, seed, b,
                block_starts, keys_lo, keys_hi):
     n = src.shape[1]
-    positions = np.empty(n, dtype=np.int64)
     observed = np.empty(n, dtype=np.int64)
+    held = np.empty(n, dtype=out.dtype)
     block = np.searchsorted(block_starts, g_lo + i_lo, side="right") - 1
     for i in range(i_lo, i_hi):
         g = g_lo + i
         while g >= block_starts[block + 1]:
             block += 1
         row = np.uint64(g - block_starts[block])
+        target = out[i]
+        # The row is copied (converted to the buffer's dtype) and its values
+        # are swapped where they lie: no table of positions, no gather.
+        count = n
         if mask_fixed:
             count = 0
             for k in range(n):
+                target[k] = src[g, k]
                 if math.isfinite(_decode(src[g, k], lut)):
                     observed[count] = k
-                    positions[count] = k
                     count += 1
-                else:
-                    out[i, k] = src[g, k]
-            shuffle_positions(positions, count, seed, b, row,
-                              keys_lo[block], keys_hi[block])
-            for t in range(count):
-                out[i, observed[t]] = src[g, positions[t]]
         else:
             for k in range(n):
-                positions[k] = k
-            shuffle_positions(positions, n, seed, b, row,
-                              keys_lo[block], keys_hi[block])
-            for k in range(n):
-                out[i, k] = src[g, positions[k]]
+                target[k] = src[g, k]
+        if count == n:
+            # every sample observed: the two mask modes are the same shuffle
+            _shuffle(target, n, seed, b, row, keys_lo[block], keys_hi[block])
+        else:
+            # mask_fixed with gaps: the observed values among themselves
+            for t in range(count):
+                held[t] = target[observed[t]]
+            _shuffle(held, count, seed, b, row, keys_lo[block], keys_hi[block])
+            for t in range(count):
+                target[observed[t]] = held[t]
 
 
 @nb.njit(**_JIT_PARALLEL)
