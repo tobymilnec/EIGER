@@ -165,15 +165,12 @@ def _decode_overload(value, lut):
 
 @nb.njit(**_JIT_INLINE)
 def _centre_row(W, i, mean, lut, out):
-    """``out[k] = decode(W[i, k]) - mean``; True when every value is finite."""
+    """``out[k] = decode(W[i, k]) - mean``. Nothing else happens in the
+    loop, so the compiler may widen and subtract several values at a time
+    (the callers know from ``s1`` whether the row is fully observed)."""
 
-    finite = True
     for k in range(W.shape[1]):
-        r = _decode(W[i, k], lut) - mean
-        out[k] = r
-        if not math.isfinite(r):
-            finite = False
-    return finite
+        out[k] = _decode(W[i, k], lut) - mean
 
 
 # --------------------------------------------------------------------------
