@@ -438,12 +438,23 @@ def load_npy_inputs(
     lut_path: Path | None = None,
     storage_dtype: str = "float64",
     locations_no_header: bool = False,
+    keep_codes: bool = False,
 ) -> tuple[np.ndarray, pd.DataFrame, list[str]]:
-    """Read a ``.npy`` matrix, its ``--samples`` list and its coordinates."""
+    """Read a ``.npy`` matrix, its ``--samples`` list and its coordinates.
+
+    ``keep_codes`` (the v3 engine only) reads the matrix with the engine's
+    loader: uint8 codes stay codes, behind their lookup table.
+    """
 
     try:
-        matrix = load_npy_matrix(betas_path, lut_path=lut_path,
-                                 storage_dtype=storage_dtype)
+        if keep_codes:
+            from .v3.storage import load_matrix as load_engine_matrix
+
+            matrix = load_engine_matrix(betas_path, lut_path=lut_path,
+                                        storage=storage_dtype)
+        else:
+            matrix = load_npy_matrix(betas_path, lut_path=lut_path,
+                                     storage_dtype=storage_dtype)
         samples = read_samples(samples_path)
     except ConvertError as exc:
         raise SystemExit(f"[eiger2] error: {exc}") from None
@@ -458,6 +469,10 @@ def load_npy_inputs(
             f"--betas has {matrix.shape[0]} rows and --locations has "
             f"{len(locations)}; they must correspond row for row."
         )
+    if getattr(matrix, "is_coded", False):
+        # Codes are not decoded here; the engine checks the value range as
+        # it reads them.
+        return matrix, locations[["chr", "start", "end"]], samples
     return _validate(matrix, locations, samples)
 
 
@@ -591,9 +606,9 @@ def _resolve_inputs(args: argparse.Namespace):
         return (
             *load_npy_inputs(betas_path, locations_path, samples_path,
                              lut_path=lut_path,
-                             storage_dtype=getattr(args, "storage_dtype",
-                                                   "float64"),
-                             locations_no_header=args.locations_no_header),
+                             storage_dtype=_storage_dtype(args),
+                             locations_no_header=args.locations_no_header,
+                             keep_codes=_engine_name(args) == "v3"),
             paths,
         )
     return (
@@ -631,6 +646,81 @@ _AXIS_MODES = {
     "off": "off",
     "experimental-inference": "experimental_inference",
 }
+
+
+#: ``eiger2 call`` options of the v3 research engine (``--engine v3``), with
+#: the value each has when it was not given.
+_ENGINE_OPTIONS = {"engine_s0": None, "engine_lag_rows": None,
+                   "engine_chrom_padding": None, "engine_chunk_rows": None,
+                   "engine_memory_cap_gib": None, "engine_exact_skips": True}
+
+
+def _engine_name(args: argparse.Namespace) -> str:
+    return getattr(args, "engine", None) or "v2"
+
+
+def _storage_dtype(args: argparse.Namespace) -> str:
+    """``--storage-dtype``, or its default: float64 (float32 on the v3
+    engine)."""
+
+    given = getattr(args, "storage_dtype", None)
+    if given:
+        return given
+    return "float32" if _engine_name(args) == "v3" else "float64"
+
+
+def _engine_from_args(args: argparse.Namespace):
+    """``None`` for the v2 code (the default), or the v3 engine's settings.
+
+    Nothing of ``eiger2.v3`` is imported unless ``--engine v3`` was given.
+    ``--engine v3`` with ``--legacy`` / ``--mode adj`` is an error: those
+    always run the v2 code.
+    """
+
+    given = [k for k, default in _ENGINE_OPTIONS.items()
+             if getattr(args, k, default) != default]
+    if _engine_name(args) != "v3":
+        if given:
+            raise SystemExit(
+                "[eiger2] error: "
+                + ", ".join("--" + k.replace("_", "-").replace(
+                    "engine-exact-skips", "engine-no-exact-skips") for k in given)
+                + (" applies" if len(given) == 1 else " apply")
+                + " to --engine v3 only"
+            )
+        return None
+    if _resolve_mode(args) == "adj":
+        raise SystemExit(
+            "[eiger2] error: --engine v3 runs --mode win only; --mode adj "
+            "(--legacy) always runs the v2 code and cannot be combined with it"
+        )
+    from .v3 import EngineConfig
+
+    settings: dict = {"storage": _storage_dtype(args),
+                      "exact_skips": bool(getattr(args, "engine_exact_skips",
+                                                  True))}
+    if getattr(args, "engine_s0", None) is not None:
+        settings["s0"] = args.engine_s0
+    if getattr(args, "engine_lag_rows", None) is not None:
+        try:
+            lags = tuple(int(v) for v in args.engine_lag_rows.split(","))
+        except ValueError:
+            raise SystemExit("[eiger2] error: --engine-lag-rows takes "
+                             "comma-separated whole numbers of CpG rows, such "
+                             "as 1000,2000,4000") from None
+        settings.update(lag_scheme="fixed_rows", lag_rows=lags)
+    if getattr(args, "engine_chrom_padding", None) is not None:
+        settings["chrom_padding"] = args.engine_chrom_padding
+    if getattr(args, "engine_chunk_rows", None) is not None:
+        settings["chunk_rows"] = args.engine_chunk_rows
+    if getattr(args, "engine_memory_cap_gib", None) is not None:
+        settings["memory_cap_gib"] = args.engine_memory_cap_gib
+    engine = EngineConfig(**settings)
+    try:
+        engine.validate()
+    except ValueError as exc:
+        raise SystemExit(f"[eiger2] error: {exc}") from None
+    return engine
 
 
 def _resolve_mode(args: argparse.Namespace) -> str:
@@ -695,7 +785,7 @@ def _config_from_args(args: argparse.Namespace) -> RegionFdrConfig:
         permutation_seed=args.permutation_seed,
         mask_mode=args.mask_mode.replace("-", "_"),
         scan_mode=args.scan_mode,
-        storage_dtype=args.storage_dtype,
+        storage_dtype=_storage_dtype(args),
         min_sample_fraction=args.min_sample_fraction or 0.0,
         discovery_only=args.discovery_only,
         axis_mode=_AXIS_MODES[args.axis_annotations],
@@ -729,11 +819,12 @@ def command_call(args: argparse.Namespace) -> int:
     # path cannot make the source tree look dirty.
     git_provenance = _git_provenance()
     config = _config_from_args(args)
+    engine = _engine_from_args(args)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     matrix, locations, samples, input_paths = _resolve_inputs(args)
     n_rows, n_samples = matrix.shape
-    if config.storage_dtype == "float32":
+    if engine is None and config.storage_dtype == "float32":
         # Convert before the call so the parsed float64 copy can be freed. A
         # float32 .npy input is already float32 and is not copied.
         matrix = matrix.astype(np.float32, copy=False)
@@ -765,6 +856,7 @@ def command_call(args: argparse.Namespace) -> int:
                                       workers=getattr(args, "workers", 1),
                                       temp_dir=getattr(args, "temp_dir", None),
                                       pipeline=getattr(args, "pipeline", True)),
+            **({} if engine is None else {"engine": engine}),
         )
     except (CandidateThresholdError, PermutationScanError, ValueError,
             ImportError, FastPathUnavailable) as exc:
@@ -1431,9 +1523,47 @@ def build_parser() -> argparse.ArgumentParser:
                           "chromosome at a time to bound memory; 'whole' scans "
                           "the whole matrix at once")
     run.add_argument("--storage-dtype", dest="storage_dtype",
-                     choices=["float64", "float32"], default="float64",
+                     choices=["float64", "float32"], default=None,
                      help="in-memory precision of the matrix and its permuted "
-                          "copy; peak-memory savings vary (default float64)")
+                          "copy; peak-memory savings vary (default float64; "
+                          "float32 with --engine v3)")
+    run.add_argument("--engine", choices=["v2", "v3"], default="v2",
+                     help="'v2' (default): the released code. 'v3': the "
+                          "research engine for --mode win (opt-in; keyed "
+                          "random stream, float32 storage by default, uint8 "
+                          "codes read without decoding). Its results agree "
+                          "with v2 within seed-to-seed noise but are not "
+                          "identical to it. Not available with --mode adj "
+                          "(--legacy). Needs numba.")
+    run.add_argument("--engine-s0", dest="engine_s0", type=float, default=None,
+                     help="--engine v3: variance offset s0 of the pair "
+                          "statistic, covariance / sqrt((v_i + s0)(v_j + s0)) "
+                          "(default 0: the correlation)")
+    run.add_argument("--engine-lag-rows", dest="engine_lag_rows", default=None,
+                     metavar="L1,L2,...",
+                     help="--engine v3: fixed lags in CpG rows for the null "
+                          "threshold, instead of the random draws")
+    run.add_argument("--engine-chrom-padding", dest="engine_chrom_padding",
+                     choices=["v2", "none"], default=None,
+                     help="--engine v3: 'v2' (default) lets a chromosome's "
+                          "first and last windows read the neighbouring "
+                          "chromosome's rows, as v2 does; 'none' stops "
+                          "windows at the chromosome")
+    run.add_argument("--engine-chunk-rows", dest="engine_chunk_rows", type=int,
+                     default=None,
+                     help="--engine v3: rows per unit of threaded work "
+                          "(default 4096); no result depends on it")
+    run.add_argument("--engine-memory-cap-gib", dest="engine_memory_cap_gib",
+                     type=float, default=None,
+                     help="--engine v3: memory the run may plan to use "
+                          "(default 48; lowered to 90%% of a cgroup limit and "
+                          "75%% of RAM). A run that needs more stops before "
+                          "it starts")
+    run.add_argument("--engine-no-exact-skips", dest="engine_exact_skips",
+                     action="store_false",
+                     help="--engine v3: compute every pair statistic, also "
+                          "those that cannot reach an output (same results, "
+                          "slower; for checking)")
     run.add_argument("--no-discoveries-table", dest="no_discoveries_table",
                      action="store_true",
                      help="do not write discoveries.csv")

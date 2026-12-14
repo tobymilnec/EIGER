@@ -584,7 +584,9 @@ def annotate_axes(
         raise ValueError("mode must be 'descriptive' or 'experimental_inference'")
     regions = np.asarray(regions, dtype=int).reshape(-1, 2)
     n = len(regions)
-    matrix = np.asarray(betas)
+    # A row adapter (eiger2.v3.storage.StoredRows) decodes the rows it is
+    # asked for; converting it here would decode the whole matrix.
+    matrix = betas if getattr(betas, "decodes_rows", False) else np.asarray(betas)
     experimental = mode == "experimental_inference"
 
     candidate_rows = np.zeros(matrix.shape[0], dtype=bool)

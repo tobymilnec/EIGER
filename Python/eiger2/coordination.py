@@ -1693,6 +1693,7 @@ def call_coordinated_regions(
     progress: Callable[[str], None] | None = None,
     execution: ExecutionConfig | None = None,
     coordinate_system: str = "unspecified",
+    engine=None,
 ) -> RegionFdrRun:
     """Run the supported method end to end on one matrix.
 
@@ -1717,8 +1718,22 @@ def call_coordinated_regions(
     ``coordinate_system`` (one of :data:`COORDINATE_SYSTEMS`, default
     ``"unspecified"``) declares what ``locations`` means. It is metadata only,
     recorded as ``input.coordinate_system``; no computation reads it.
+
+    ``engine`` (an :class:`eiger2.v3.EngineConfig`, default ``None``) selects
+    the v3 research engine for mode ``win``. Left unset, nothing of the v3
+    engine is imported and the run is the v2 code, unchanged. The legacy
+    profile is refused by the engine: ``--legacy`` never reaches it.
     """
 
+    if engine is not None:
+        # Lazy: a run without ``engine`` never imports eiger2.v3.
+        from .v3.engine import run as _v3_run
+
+        return _v3_run(
+            betas, locations, engine=engine, sample_names=sample_names,
+            config=config, progress=progress, execution=execution,
+            coordinate_system=coordinate_system,
+        )
     if coordinate_system not in COORDINATE_SYSTEMS:
         raise ValueError(f"coordinate_system must be one of {COORDINATE_SYSTEMS}; "
                          f"got {coordinate_system!r}")
