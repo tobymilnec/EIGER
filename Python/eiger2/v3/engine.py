@@ -1132,6 +1132,26 @@ def _is_exactly(raw, array: np.ndarray) -> bool:
 # --------------------------------------------------------------------------
 
 
+def _first_phase_threads(execution: ExecutionConfig, threads: int, cores: int,
+                         record: dict) -> int:
+    """Threads for the work before the permutations (preparing the input and
+    the observed scan), which runs in this process alone.
+
+    A run asked for ``workers`` processes of ``threads`` threads each may
+    use ``workers x threads`` CPUs; until the workers exist this process
+    uses that many threads rather than ``threads`` (every available core
+    for ``workers="auto"``). Results do not depend on the thread count."""
+
+    import numba
+
+    pool = int(numba.config.NUMBA_NUM_THREADS)
+    budget = (cores if execution.workers == "auto"
+              else int(execution.workers) * threads)
+    first = max(threads, min(budget, cores, pool))
+    record["threads_before_permutations"] = first
+    return first
+
+
 def _permutation_threads(execution: ExecutionConfig, workers: int, cores: int,
                          threads: int, record: dict) -> int:
     """Threads per scanning process once the worker count is known.
@@ -1218,13 +1238,15 @@ def run(
     paths: dict[str, Any] = {}
     threads = resolve_threads(execution, resolved)
     _kernels()        # sets numba's cache home before numba is imported
-    with _one_run(), MemoryMonitor() as memory, _numba_threads(threads):
+    cores = available_cores()
+    first = _first_phase_threads(execution, threads, cores, resolved)
+    with _one_run(), MemoryMonitor() as memory, _numba_threads(first):
         kernel_report = _require_selftest()
         resolved["numba_cache"] = dict(_STATE.get("numba_cache") or {})
         run_ = _run(betas, locations, sample_names=sample_names, config=config,
                     engine=engine, progress=progress, execution=execution,
                     coordinate_system=coordinate_system, threads=threads,
-                    cores=available_cores(), resolved=resolved, paths=paths)
+                    cores=cores, resolved=resolved, paths=paths)
     manifest = run_.manifest
     manifest["execution"] = execution_block(
         execution, cpu_seconds=time.process_time() - cpu_started)
@@ -1322,6 +1344,9 @@ def _run(betas, locations, *, sample_names, config, engine, progress,
             scanner, engine, workers, requested, cores, threads, b_total,
             resolved)
         resolved["workers"] = workers
+        import numba
+
+        numba.set_num_threads(threads)       # the first phase may have had more
         threads = _permutation_threads(execution, workers, cores, threads,
                                        resolved)
         t1 = time.perf_counter()

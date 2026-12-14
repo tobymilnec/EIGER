@@ -1142,3 +1142,41 @@ def test_cli_refuses_lag_options_the_fixed_lags_would_ignore(tmp_path, extra):
                   "--engine", "v3", "--engine-lag-rows", "300,500", *extra])
     assert "cannot be combined with --engine-lag-rows" in str(error.value)
     assert not (tmp_path / "o" / "regions.csv").exists()
+
+
+def test_the_first_phase_uses_the_cpus_the_workers_will():
+    import numba
+
+    pool = int(numba.config.NUMBA_NUM_THREADS)
+    first = v3engine._first_phase_threads
+    assert first(ExecutionConfig(threads=1, workers=4), 1, 8, {}) == min(4, pool)
+    assert first(ExecutionConfig(threads=2, workers=3), 2, 8, {}) == max(
+        2, min(6, pool))
+    assert first(ExecutionConfig(threads=1, workers="auto"), 1, 8, {}) == min(
+        8, pool)
+    assert first(ExecutionConfig(threads=3, workers=1), 3, 8, {}) == 3
+    assert first(ExecutionConfig(threads=1, workers=64), 1, 8, {}) == min(8, pool)
+
+
+def test_first_phase_threads_change_no_result_and_are_restored(invariance_base):
+    import numba
+
+    betas, locations, config, base = invariance_base
+    before = numba.get_num_threads()
+    seen = []
+    scan = v3engine.Scanner.scan
+
+    def spy(self, b, **kwargs):
+        seen.append((b, numba.get_num_threads()))
+        return scan(self, b, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(v3engine.Scanner, "scan", spy)
+        run = run_v3(betas, locations, config, threads=1, workers=2)
+    assert numba.get_num_threads() == before
+    assert same_run(run, base)
+    pool = int(numba.config.NUMBA_NUM_THREADS)
+    resolved = run.manifest["execution"]["resolved"]
+    assert seen == [(0, resolved["threads_before_permutations"])]
+    assert resolved["threads_before_permutations"] >= min(2, pool)
+    assert resolved["worker_run"]["threads_per_worker"] == 1
